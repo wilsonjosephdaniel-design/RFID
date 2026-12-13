@@ -1,0 +1,9 @@
+{
+  "additionalFiles": "",
+  "compiler.optimization_flags": "-Os",
+  "customBuildProperties": "tools.ctags.cmd.path=/tmp/claude-0/s/201493871740/scratchpad/tc/fakectags",
+  "fqbn": "esp32:esp32:esp32s3:CDCOnBoot=cdc",
+  "hardwareFolders": "/root/.arduino15/packages",
+  "otherLibrariesFolders": "/root/Arduino/libraries",
+  "sketchLocation": "/home/user/RFID/firmware/relay_6ch_slave"
+}

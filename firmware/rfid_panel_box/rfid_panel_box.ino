@@ -1,5 +1,7 @@
 /*
-  RFID Panel Box firmware - Waveshare ESP32-S3-POE-ETH-8DI-8RO
+  RFID Panel Box firmware - Waveshare ESP32-S3-POE-ETH-8DI-8RO or -8DI-8DO
+  (same pin map). Outputs go to the on-board relays / DOs AND, over RS485,
+  to a Waveshare ESP32-S3-Relay-6CH running firmware/relay_6ch_slave.
   ---------------------------------------------------------------
   Board package : esp32 by Espressif Systems 3.x (W5500 Ethernet via ETH.h)
   Libraries     : none beyond the core
@@ -65,6 +67,12 @@
 #define STATUS_LED_PIN 38          // on-board WS2812, for the technician
 
 const uint8_t DI_PINS[8] = {4, 5, 6, 7, 8, 9, 10, 11};
+
+#define RS485_TX   17
+#define RS485_RX   18
+#define RS485_DE   21              // driver enable (handled by the UART)
+#define RS485_BAUD 9600
+const uint32_t RS485_SEND_MS = 200;  // relay board goes red if it hears nothing for 2 s
 
 // ================= Wiring map (0-based) =================
 #define RELAY_RED     0   // CH1
@@ -146,6 +154,45 @@ const char* stateName(State s) {
     default:           return "boot";
   }
 }
+
+// ================= RS485 link to Relay-6CH =================
+// Line: $RPB,<mask hex>,<seq>*<xor hex>\n   mask bit n = relay CHn+1
+// Reply: $ACK,<mask hex>,<seq>*<xor hex>\n  (optional - status shows link)
+uint32_t lastSendMs = 0, lastAckMs = 0, txSeq = 0;
+uint8_t sentMask = 0xFF;
+String rxLine;
+
+uint8_t xorSum(const String& body) {
+  uint8_t x = 0;
+  for (char c : body) x ^= (uint8_t)c;
+  return x;
+}
+
+void rs485Send(uint32_t now) {
+  if (relayMask == sentMask && now - lastSendMs < RS485_SEND_MS) return;
+  String body = "RPB," + String(relayMask, HEX) + "," + String(++txSeq);
+  char tail[6];
+  snprintf(tail, sizeof(tail), "*%02X\n", xorSum(body));
+  Serial1.print("$" + body + tail);
+  sentMask = relayMask;
+  lastSendMs = now;
+}
+
+void rs485Read(uint32_t now) {
+  while (Serial1.available()) {
+    char c = Serial1.read();
+    if (c == '$') { rxLine = ""; continue; }
+    if (c == '\r') continue;
+    if (c != '\n') { if (rxLine.length() < 40) rxLine += c; continue; }
+    int star = rxLine.lastIndexOf('*');
+    if (rxLine.startsWith("ACK,") && star > 0 &&
+        strtoul(rxLine.substring(star + 1).c_str(), nullptr, 16) == xorSum(rxLine.substring(0, star)))
+      lastAckMs = now;
+    rxLine = "";
+  }
+}
+
+bool relayLink() { return lastAckMs && millis() - lastAckMs < 3000; }
 
 // ================= Relays (TCA9554) =================
 bool tcaWrite(uint8_t reg, uint8_t val) {
@@ -274,7 +321,7 @@ String statusJson() {
     "\"state\":\"%s\",\"state_s\":%lu,\"light\":\"%s\",\"blink\":%s,\"buzzer\":%s,\"reader\":%s,"
     "\"truck\":%s,\"beam\":%s,\"button\":%s,\"ack\":%s,\"maint\":%s,"
     "\"di\":[%d,%d,%d,%d,%d,%d,%d,%d],"
-    "\"relays\":[%d,%d,%d,%d,%d,%d,%d,%d],\"relay_ok\":%s,"
+    "\"relays\":[%d,%d,%d,%d,%d,%d,%d,%d],\"relay_ok\":%s,\"relay6_link\":%s,"
     "\"trucks\":%lu,\"loads\":%lu,\"alarms\":%lu,\"cfg_rev\":%lu}",
     cfg.door, FW_VERSION, ETH.macAddress().c_str(), ETH.localIP().toString().c_str(),
     (unsigned long)(now / 1000), stateName(state), (unsigned long)((now - stateSinceMs) / 1000),
@@ -287,7 +334,7 @@ String statusJson() {
     diStable[4], diStable[5], diStable[6], diStable[7],
     relayMask & 1, (relayMask >> 1) & 1, (relayMask >> 2) & 1, (relayMask >> 3) & 1,
     (relayMask >> 4) & 1, (relayMask >> 5) & 1, (relayMask >> 6) & 1, (relayMask >> 7) & 1,
-    relayOk ? "true" : "false",
+    relayOk ? "true" : "false", relayLink() ? "true" : "false",
     (unsigned long)truckCount, (unsigned long)loadCount, (unsigned long)alarmCount,
     (unsigned long)cfgRev);
   return String(buf);
@@ -301,7 +348,7 @@ void handleStatus() {
 
 void handleRoot() {
   const char* col = light == L_GREEN ? "#1a9e3a" : light == L_YELLOW ? "#e0a000" : "#c62828";
-  char buf[1400];
+  char buf[1600];
   snprintf(buf, sizeof(buf),
     "<!doctype html><html><head><meta charset=utf-8>"
     "<meta name=viewport content='width=device-width,initial-scale=1'>"
@@ -312,7 +359,7 @@ void handleRoot() {
     "<h2>%s</h2><div class=l></div><b>%s</b> - %s for %lus"
     "<table><tr><td>Truck</td><td>%s</td></tr><tr><td>Beam</td><td>%s</td></tr>"
     "<tr><td>Reader trigger</td><td>%s</td></tr><tr><td>Maint key</td><td>%s</td></tr><tr><td>Buzzer</td><td>%s</td></tr>"
-    "<tr><td>Relay board</td><td>%s</td></tr>"
+    "<tr><td>On-board outputs</td><td>%s</td></tr><tr><td>Relay-6CH (RS485)</td><td>%s</td></tr>"
     "<tr><td>Trucks / loads / alarms</td><td>%lu / %lu / %lu</td></tr>"
     "<tr><td>Firmware</td><td>%s</td></tr><tr><td>MAC</td><td>%s</td></tr>"
     "<tr><td>Uptime</td><td>%lus</td></tr></table>"
@@ -322,7 +369,7 @@ void handleRoot() {
     truck ? "yes" : "no", diStable[DI_BEAM] ? "broken" : "clear",
     ((relayMask >> RELAY_READER) & 1) ? "ON (reading)" : "off",
     diStable[DI_MAINT] ? "ON" : "off", buzzerOn ? "on" : "off",
-    relayOk ? "ok" : "NOT RESPONDING",
+    relayOk ? "ok" : "NOT RESPONDING", relayLink() ? "answering" : "no reply",
     (unsigned long)truckCount, (unsigned long)loadCount, (unsigned long)alarmCount,
     FW_VERSION, ETH.macAddress().c_str(), (unsigned long)(millis() / 1000));
   http.sendHeader("Cache-Control", "no-store");
@@ -493,6 +540,10 @@ void setup() {
   truckEdgeMs = now;
   stateSinceMs = now;
 
+  Serial1.begin(RS485_BAUD, SERIAL_8N1, RS485_RX, RS485_TX);
+  Serial1.setPins(RS485_RX, RS485_TX, -1, RS485_DE);
+  Serial1.setMode(UART_MODE_RS485_HALF_DUPLEX);
+
   Network.onEvent(onNetEvent);
   ETH.begin(ETH_PHY_W5500, 1, ETH_CS, ETH_INT, ETH_RST, SPI2_HOST,
             ETH_SCK, ETH_MISO, ETH_MOSI);
@@ -527,6 +578,8 @@ void loop() {
   readInputs(now);
   runLogic(now);
   updateOutputs(now);
+  rs485Send(now);
+  rs485Read(now);
 
   netUp = ETH.linkUp() && ETH.localIP() != IPAddress(0, 0, 0, 0);
   http.handleClient();
