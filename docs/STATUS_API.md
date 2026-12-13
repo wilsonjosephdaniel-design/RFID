@@ -1,11 +1,15 @@
-# Status API - panel box (fw 2.0.0)
+# Status + settings API - panel box (fw 2.1.0)
 
-The box runs its own lights. The network is only for looking at it. Nothing here can change a light.
+The box runs its own lights. Over the network you can look at it and change a few settings.
+Nothing here can turn on a light or the reader.
 
 | URL | Returns |
 |---|---|
 | `http://<box-ip>/` | Simple status page, refreshes every 2 s (phone or PC browser) |
 | `http://<box-ip>/status` | JSON below. `Access-Control-Allow-Origin: *`, no caching |
+| `GET /config` | Current settings (JSON) |
+| `POST /config` | Change settings - needs the API key (see below) |
+| `POST /config/reset` | Back to the `config.h` defaults - needs the API key |
 
 Find `<box-ip>` in the router's DHCP list (MAC starts with an Espressif prefix), on the Serial log
 (`ETH IP ...`), or set `USE_STATIC_IP` in `config.h`.
@@ -13,11 +17,11 @@ Find `<box-ip>` in the router's DHCP list (MAC starts with an Espressif prefix),
 ## /status JSON
 ```json
 {
-  "door": "door04", "fw": "2.0.0", "mac": "F4:12:FA:00:00:00", "ip": "192.168.1.104", "uptime_s": 5321,
+  "door": "door04", "fw": "2.1.0", "mac": "F4:12:FA:00:00:00", "ip": "192.168.1.104", "uptime_s": 5321,
   "state": "loading", "state_s": 42, "light": "green", "blink": false, "buzzer": false, "reader": true,
   "truck": true, "beam": true, "button": false, "ack": false, "maint": false,
   "di": [1,1,0,0,0,0,0,0], "relays": [0,0,1,0,0,1,0,0], "relay_ok": true,
-  "trucks": 7, "loads": 19, "alarms": 0
+  "trucks": 7, "loads": 19, "alarms": 0, "cfg_rev": 3
 }
 ```
 
@@ -31,6 +35,7 @@ Find `<box-ip>` in the router's DHCP list (MAC starts with an Espressif prefix),
 | `beam` | Forklift beam broken right now |
 | `relay_ok` | false = relay board not answering - lights are NOT being driven. Treat as a fault |
 | `trucks` / `loads` / `alarms` | Counts since power-up (reset on reboot) |
+| `cfg_rev` | Settings revision; goes up on every saved change (0 = factory defaults) |
 
 ## Light logic (in the firmware)
 | Condition | Light | Reader (CH6) |
@@ -50,3 +55,55 @@ Turn off with `CHIRP_ON_TRUCK` / `ALARM_BEAM_NO_TRUCK` in `config.h`.
 - No answer for ~5 s = show the door as **offline**. The light still works without the network.
 - `relay_ok: false` = show as **fault**.
 - The app is read-only. There are no commands.
+
+## Settings (GielowONE → box)
+Saved in the board's flash, so they survive power loss. Take effect immediately, no reboot.
+
+| Field | Default | Allowed | What it does |
+|---|---|---|---|
+| `door` | `door04` | 1-15 chars, A-Z a-z 0-9 - _ | Door name on the page / JSON |
+| `chirp_on_truck` | true | true/false | Chirp when a truck docks |
+| `alarm_beam_no_truck` | true | true/false | Beep while the beam is broken at an empty door |
+| `truck_on_ms` | 2000 | 500-30000 | Truck seen this long → amber |
+| `truck_off_ms` | 3000 | 500-60000 | Truck gone this long → red |
+| `green_hold_ms` | 2000 | 0-10000 | Green (and reader) held after the beam clears |
+
+`GET /config`:
+```json
+{"door":"door04","chirp_on_truck":true,"alarm_beam_no_truck":true,"truck_on_ms":2000,
+ "truck_off_ms":3000,"green_hold_ms":2000,"rev":3,"writable":true}
+```
+
+`POST /config` - form-encoded, send only the fields you change. Every value is checked first; one bad value
+rejects the whole request (400) and nothing changes. Reply = the new settings JSON.
+```
+POST http://192.168.1.104/config
+X-Api-Key: <CONFIG_KEY>
+Content-Type: application/x-www-form-urlencoded
+
+chirp_on_truck=false&green_hold_ms=3000
+```
+```bash
+curl -H "X-Api-Key: $KEY" -d "chirp_on_truck=false&green_hold_ms=3000" http://192.168.1.104/config
+```
+C# (GielowONE server):
+```csharp
+var req = new HttpRequestMessage(HttpMethod.Post, $"http://{boxIp}/config") {
+    Content = new FormUrlEncodedContent(new Dictionary<string, string> {
+        ["chirp_on_truck"] = "false", ["green_hold_ms"] = "3000" })
+};
+req.Headers.Add("X-Api-Key", boxKey);                 // from server config, never in the browser
+var resp = await http.SendAsync(req);                 // 200 = saved, 400 = bad value, 401/403 = key/IP
+```
+
+Security
+- The key is set at flash time in `firmware/rfid_panel_box/secrets.h` (copy `secrets.h.example`; not in git).
+  No key = settings are read-only.
+- `CONFIG_SERVER_IP` in `secrets.h` locks changes to the company server's address.
+- Plain HTTP: keep the boxes on the plant VLAN and only let the server reach port 80.
+- Only GielowONE's **server** calls `POST /config`. Its web page talks to the server, never to the box,
+  so the key never reaches a browser. Log who changed what (the box only logs the IP on Serial).
+
+Suggested GielowONE screen: one row per door (from `/status`), an Edit button that opens the six settings
+(from `/config`), Save → server POSTs to that box → show the returned `rev`. A box that was replaced
+comes up on the `config.h` defaults (`rev` 0): the server can re-send its saved settings when it sees that.

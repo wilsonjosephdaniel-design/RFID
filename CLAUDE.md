@@ -21,7 +21,8 @@ Read `README.md` first, then `docs/STATUS_API.md`, then `firmware/rfid_panel_box
 
 ## Hard rules
 - Stand-alone (owner's decision, Dec 2026): the box runs the light logic itself. It does not talk to the
-  reader, MQTT or the MERP/RFID service. The inventory app only reads `/status` - no remote commands.
+  reader, MQTT or the MERP/RFID service. GielowONE reads `/status` and may change settings via
+  `POST /config` (API key). Never add a network command that turns on a light or the reader.
 - Exactly one light on at a time (red / yellow / green) - never two.
 - Green only while a truck is docked and the beam is (or was within 2 s) broken. Red is the default.
 - The board is PoE-powered. Leave the 7-36 V input alone in docs and wiring.

@@ -10,9 +10,10 @@ inventory app only reads a status page from each box (`docs/STATUS_API.md`).
 | Path | What |
 |---|---|
 | `CLAUDE.md` | Task list for Claude Code |
-| `firmware/rfid_panel_box/rfid_panel_box.ino` | Arduino sketch for the Waveshare ESP32-S3-POE-ETH-8DI-8RO (fw 2.0.0, stand-alone) |
-| `firmware/rfid_panel_box/config.h` | Per-door settings: door id, static IP, light timing, buzzer options, input polarity |
-| `docs/STATUS_API.md` | Status page + `/status` JSON for the inventory app, light logic table |
+| `firmware/rfid_panel_box/rfid_panel_box.ino` | Arduino sketch for the Waveshare ESP32-S3-POE-ETH-8DI-8RO (fw 2.1.0, stand-alone) |
+| `firmware/rfid_panel_box/config.h` | Per-door defaults: door id, static IP, light timing, buzzer options, input polarity. Door id, timing and buzzer can also be changed remotely (`POST /config`) |
+| `firmware/rfid_panel_box/secrets.h.example` | Copy to `secrets.h` and set the API key GielowONE uses to change settings (not committed) |
+| `docs/STATUS_API.md` | Status page, `/status` JSON and `/config` settings API for GielowONE, light logic table |
 | `docs/drawings/RFID_Panel_Box_RPB-001_rev8.pdf / .dxf` | 2-sheet drawing: panel layout + wiring schematic (ANSI C, inches) |
 | `docs/parts-list/RFID_Panel_Box_Parts_List_rev5.pdf` | BOM per box, compatibility checks, layout |
 | `docs/schematic/RFID_Panel_Box_Illustrated_Schematic_rev8.png / .pdf` | One-page illustrated schematic with wire numbers |
@@ -34,7 +35,7 @@ inventory app only reads a status page from each box (`docs/STATUS_API.md`).
 | B1 | DIHOOL M16 laser diffuse sensor, NO, 3–80 cm (listing says NPN; meter it - PNP also works, see W3 option B) | **truck present** → K1 DI1 (BN +12, BU 0 V, BK signal) |
 | B2 | JUTAI IRR-7M retro-reflective beam, relay out | **forklift beam** → NO to K1 DI2, COM to K1 DGND / 0 V (RD +12, BK 0 V, WH COM, GN NO, YE NC) |
 | HL1/HL2 | 12 V stack lights (R/A/G + buzzer), wired in parallel at TB2 | K1 CH1 red, CH2 amber, CH3 green, CH4 buzzer; CH1-CH5 commons jumpered to +12 V. CH6 = reader trigger (C on 0 V, not jumpered) |
-| CS1 | Operator station (rev 9 proposal): S2 ACK/SILENCE, S3 MAINT key; S1 optional | K1 DI4 / DI5 used by fw 2.0.0. S1 (DI3) is only reported; its lamp is dropped. Sheet W3 |
+| CS1 | Operator station (rev 9 proposal): S2 ACK/SILENCE, S3 MAINT key; S1 optional | K1 DI4 / DI5 used by fw 2.x. S1 (DI3) is only reported; its lamp is dropped. Sheet W3 |
 | TB0 / TB2 | AC entry terminals (L/N/PE) / lamp marshalling (rev 9 proposal) | Sheets W1 / W2 |
 
 ## Light logic (runs in the firmware)
@@ -59,7 +60,7 @@ Build: Arduino IDE 2.x or arduino-cli, `esp32` core **3.x** (compiled clean on 3
 board "ESP32S3 Dev Module", USB CDC On Boot = Enabled. Edit `config.h` per door, then flash over USB-C.
 The on-board RGB LED shows red = no Ethernet, green = Ethernet up, amber = relay board not answering.
 
-1. Flash, open Serial at 115200. You should see `RFID panel box door04 fw 2.0.0`, then `ETH IP ...`.
+1. Flash, open Serial at 115200. You should see `RFID panel box door04 fw 2.1.0 ... cfg rev 0`, then `ETH IP ...`.
    CH1 (red) is on from power-up.
 2. Put a hand in front of B1 → `DI1 -> 1`; after 2 s `State empty -> docked`, CH1 off, CH2 amber, one chirp on CH4.
    If it reads backwards, flip `INPUT_ACTIVE_LOW`.
@@ -67,7 +68,8 @@ The on-board RGB LED shows red = no Ethernet, green = Ethernet up, amber = relay
    Decide NO vs NC on the JUTAI so that "beam broken" = 1.
 4. Clear B1 → red after 3 s. Block the beam with no truck → red stays, CH6 stays off, CH4 beeps; press S2 → quiet.
 5. Turn S3 → amber blinks. Only one of CH1-CH3 is ever on.
-6. Browse to `http://<box-ip>/` → status page; `http://<box-ip>/status` → JSON. Unplug Ethernet → lights
+6. Browse to `http://<box-ip>/` → status page; `curl -H "X-Api-Key: <key>" -d chirp_on_truck=false http://<box-ip>/config`
+   → reply shows the change, survives a power cycle; `http://<box-ip>/status` → JSON. Unplug Ethernet → lights
    keep working.
 7. Reader GPI1: meter U1 pin 12 → TB1 0 V = 12 V always. Pin 11 → 0 V only while green (CH6 closed).
    Set GPI1 trigger mode in the reader's config tool: read while the input is on, stop when it goes off.

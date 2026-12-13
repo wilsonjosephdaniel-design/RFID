@@ -9,6 +9,9 @@
   No server, broker or reader is needed. The network is only used for a
   read-only status page (http://<ip>/) and JSON (http://<ip>/status) that
   the inventory app can show. See docs/STATUS_API.md.
+  Settings (door name, buzzer on/off, timings) can be changed over the
+  network with POST /config + API key; they're saved in flash (NVS).
+  Nothing over the network can turn on a light or the reader.
 
   Light logic
     MAINT key on           -> amber blinking
@@ -40,10 +43,11 @@
 #include <SPI.h>
 #include <Wire.h>
 #include <WebServer.h>
+#include <Preferences.h>
 #include <esp_task_wdt.h>
 #include "config.h"
 
-#define FW_VERSION "2.0.0"
+#define FW_VERSION "2.1.0"
 
 // ================= Board pins =================
 // Waveshare ESP32-S3-ETH-8DI-8RO wiki pin map. ETH_RST 39 still to confirm.
@@ -82,9 +86,21 @@ const uint32_t CHIRP_MS         = 200;
 const uint32_t BUZZER_MAX_MS    = 30000;  // per event
 const uint32_t RELAY_REFRESH_MS = 1000;   // rewrite expander in case it reset
 const uint32_t WDT_TIMEOUT_S    = 20;
+const uint32_t BOOT_RED_MS      = 2000;   // red while sensors settle
 
 enum Light { L_RED, L_YELLOW, L_GREEN };
 enum State { S_BOOT, S_EMPTY, S_DOCKED, S_LOADING, S_MAINT, S_BEAM_ALARM };
+
+// ================= Settings (NVS, defaults from config.h) =================
+struct Settings {
+  char door[16];
+  bool chirp;            // chirp when a truck docks
+  bool alarm;            // beep while beam broken at an empty door
+  uint32_t truckOnMs, truckOffMs, greenHoldMs;
+};
+Settings cfg;
+uint32_t cfgRev = 0;     // bumps on every saved change
+Preferences prefs;
 
 // ================= State =================
 WebServer http(HTTP_PORT);
@@ -184,7 +200,7 @@ void setState(State s, uint32_t now) {
   Serial.printf("State %s -> %s\n", stateName(state), stateName(s));
   if (s == S_DOCKED && state == S_EMPTY) {
     truckCount++;
-    if (CHIRP_ON_TRUCK) chirpUntilMs = now + CHIRP_MS;
+    if (cfg.chirp) chirpUntilMs = now + CHIRP_MS;
   }
   if (s == S_LOADING && state != S_LOADING) loadCount++;
   if (s == S_BEAM_ALARM) { alarmCount++; alarmStartMs = now; alarmSilenced = false; }
@@ -193,19 +209,19 @@ void setState(State s, uint32_t now) {
 }
 
 void runLogic(uint32_t now) {
-  // Truck filter: on after TRUCK_ON_MS steady, off after TRUCK_OFF_MS steady
+  // Truck filter: on after truckOnMs steady, off after truckOffMs steady
   bool raw = diStable[DI_TRUCK];
   uint32_t held = now - truckEdgeMs;
-  if (raw && !truck && held >= TRUCK_ON_MS)  truck = true;
-  if (!raw && truck && held >= TRUCK_OFF_MS) truck = false;
+  if (raw && !truck && held >= cfg.truckOnMs)  truck = true;
+  if (!raw && truck && held >= cfg.truckOffMs) truck = false;
 
   bool beam = diStable[DI_BEAM];
-  bool beamHeld = beam || (beamSeen && now - beamOffMs < GREEN_HOLD_MS);
+  bool beamHeld = beam || (beamSeen && now - beamOffMs < cfg.greenHoldMs);
 
   State s;
   if (diStable[DI_MAINT])     s = S_MAINT;
-  else if (now < TRUCK_ON_MS) s = S_BOOT;          // red while sensors settle
-  else if (!truck)            s = (beam && ALARM_BEAM_NO_TRUCK) ? S_BEAM_ALARM : S_EMPTY;
+  else if (now < BOOT_RED_MS) s = S_BOOT;          // red while sensors settle
+  else if (!truck)            s = (beam && cfg.alarm) ? S_BEAM_ALARM : S_EMPTY;
   else if (beamHeld)          s = S_LOADING;
   else                        s = S_DOCKED;
   setState(s, now);
@@ -262,8 +278,8 @@ String statusJson() {
     "\"truck\":%s,\"beam\":%s,\"button\":%s,\"ack\":%s,\"maint\":%s,"
     "\"di\":[%d,%d,%d,%d,%d,%d,%d,%d],"
     "\"relays\":[%d,%d,%d,%d,%d,%d,%d,%d],\"relay_ok\":%s,"
-    "\"trucks\":%lu,\"loads\":%lu,\"alarms\":%lu}",
-    DOOR_ID, FW_VERSION, ETH.macAddress().c_str(), ETH.localIP().toString().c_str(),
+    "\"trucks\":%lu,\"loads\":%lu,\"alarms\":%lu,\"cfg_rev\":%lu}",
+    cfg.door, FW_VERSION, ETH.macAddress().c_str(), ETH.localIP().toString().c_str(),
     (unsigned long)(now / 1000), stateName(state), (unsigned long)((now - stateSinceMs) / 1000),
     lightName(light), lightBlink ? "true" : "false", buzzerOn ? "true" : "false",
     ((relayMask >> RELAY_READER) & 1) ? "true" : "false",
@@ -275,7 +291,8 @@ String statusJson() {
     relayMask & 1, (relayMask >> 1) & 1, (relayMask >> 2) & 1, (relayMask >> 3) & 1,
     (relayMask >> 4) & 1, (relayMask >> 5) & 1, (relayMask >> 6) & 1, (relayMask >> 7) & 1,
     relayOk ? "true" : "false",
-    (unsigned long)truckCount, (unsigned long)loadCount, (unsigned long)alarmCount);
+    (unsigned long)truckCount, (unsigned long)loadCount, (unsigned long)alarmCount,
+    (unsigned long)cfgRev);
   return String(buf);
 }
 
@@ -303,7 +320,7 @@ void handleRoot() {
     "<tr><td>Firmware</td><td>%s</td></tr><tr><td>MAC</td><td>%s</td></tr>"
     "<tr><td>Uptime</td><td>%lus</td></tr></table>"
     "<p><a href=/status>JSON</a></p></body></html>",
-    DOOR_ID, col, lightBlink ? ";opacity:.6" : "", DOOR_ID,
+    cfg.door, col, lightBlink ? ";opacity:.6" : "", cfg.door,
     lightName(light), stateName(state), (unsigned long)((millis() - stateSinceMs) / 1000),
     truck ? "yes" : "no", diStable[DI_BEAM] ? "broken" : "clear",
     ((relayMask >> RELAY_READER) & 1) ? "ON (reading)" : "off",
@@ -313,6 +330,122 @@ void handleRoot() {
     FW_VERSION, ETH.macAddress().c_str(), (unsigned long)(millis() / 1000));
   http.sendHeader("Cache-Control", "no-store");
   http.send(200, "text/html", buf);
+}
+
+// ================= Remote settings =================
+void defaultSettings() {
+  strlcpy(cfg.door, DOOR_ID, sizeof(cfg.door));
+  cfg.chirp = CHIRP_ON_TRUCK;
+  cfg.alarm = ALARM_BEAM_NO_TRUCK;
+  cfg.truckOnMs = TRUCK_ON_MS;
+  cfg.truckOffMs = TRUCK_OFF_MS;
+  cfg.greenHoldMs = GREEN_HOLD_MS;
+}
+
+void loadSettings() {
+  defaultSettings();
+  if (!prefs.begin("rpb", true)) return;      // nothing saved yet
+  if (prefs.isKey("rev")) {
+    prefs.getString("door", cfg.door, sizeof(cfg.door));
+    cfg.chirp       = prefs.getBool("chirp", cfg.chirp);
+    cfg.alarm       = prefs.getBool("alarm", cfg.alarm);
+    cfg.truckOnMs   = prefs.getUInt("t_on", cfg.truckOnMs);
+    cfg.truckOffMs  = prefs.getUInt("t_off", cfg.truckOffMs);
+    cfg.greenHoldMs = prefs.getUInt("g_hold", cfg.greenHoldMs);
+    cfgRev          = prefs.getUInt("rev", 0);
+  }
+  prefs.end();
+}
+
+void saveSettings() {
+  prefs.begin("rpb", false);
+  prefs.putString("door", cfg.door);
+  prefs.putBool("chirp", cfg.chirp);
+  prefs.putBool("alarm", cfg.alarm);
+  prefs.putUInt("t_on", cfg.truckOnMs);
+  prefs.putUInt("t_off", cfg.truckOffMs);
+  prefs.putUInt("g_hold", cfg.greenHoldMs);
+  prefs.putUInt("rev", ++cfgRev);
+  prefs.end();
+}
+
+String configJson() {
+  char buf[300];
+  snprintf(buf, sizeof(buf),
+    "{\"door\":\"%s\",\"chirp_on_truck\":%s,\"alarm_beam_no_truck\":%s,"
+    "\"truck_on_ms\":%lu,\"truck_off_ms\":%lu,\"green_hold_ms\":%lu,"
+    "\"rev\":%lu,\"writable\":%s}",
+    cfg.door, cfg.chirp ? "true" : "false", cfg.alarm ? "true" : "false",
+    (unsigned long)cfg.truckOnMs, (unsigned long)cfg.truckOffMs, (unsigned long)cfg.greenHoldMs,
+    (unsigned long)cfgRev, strlen(CONFIG_KEY) ? "true" : "false");
+  return String(buf);
+}
+
+// Key must match; optional lock to the company server's IP.
+bool authorized() {
+  if (!strlen(CONFIG_KEY)) { http.send(403, "text/plain", "config writes disabled (no CONFIG_KEY)"); return false; }
+  if (strlen(CONFIG_SERVER_IP) && http.client().remoteIP().toString() != CONFIG_SERVER_IP) {
+    http.send(403, "text/plain", "not allowed from this address"); return false;
+  }
+  if (http.header("X-Api-Key") != CONFIG_KEY) { http.send(401, "text/plain", "bad key"); return false; }
+  return true;
+}
+
+bool parseBool(const String& v, bool& out) {
+  String t = v; t.toLowerCase();
+  if (t == "1" || t == "true" || t == "on")   { out = true;  return true; }
+  if (t == "0" || t == "false" || t == "off") { out = false; return true; }
+  return false;
+}
+
+bool parseMs(const String& v, uint32_t lo, uint32_t hi, uint32_t& out) {
+  if (!v.length() || v.length() > 6) return false;
+  for (char c : v) if (!isdigit((unsigned char)c)) return false;
+  uint32_t n = v.toInt();
+  if (n < lo || n > hi) return false;
+  out = n;
+  return true;
+}
+
+void handleConfigGet() {
+  http.sendHeader("Access-Control-Allow-Origin", "*");
+  http.sendHeader("Cache-Control", "no-store");
+  http.send(200, "application/json", configJson());
+}
+
+// POST form fields (any subset): door, chirp_on_truck, alarm_beam_no_truck,
+// truck_on_ms, truck_off_ms, green_hold_ms. All checked before any are applied.
+void handleConfigPost() {
+  if (!authorized()) return;
+  Settings n = cfg;
+  String err;
+  if (http.hasArg("door")) {
+    String d = http.arg("door");
+    bool ok = d.length() >= 1 && d.length() < sizeof(n.door);
+    for (char c : d) if (!isalnum((unsigned char)c) && c != '-' && c != '_') ok = false;
+    if (ok) strlcpy(n.door, d.c_str(), sizeof(n.door)); else err += "door ";
+  }
+  if (http.hasArg("chirp_on_truck") && !parseBool(http.arg("chirp_on_truck"), n.chirp)) err += "chirp_on_truck ";
+  if (http.hasArg("alarm_beam_no_truck") && !parseBool(http.arg("alarm_beam_no_truck"), n.alarm)) err += "alarm_beam_no_truck ";
+  if (http.hasArg("truck_on_ms") && !parseMs(http.arg("truck_on_ms"), 500, 30000, n.truckOnMs)) err += "truck_on_ms(500-30000) ";
+  if (http.hasArg("truck_off_ms") && !parseMs(http.arg("truck_off_ms"), 500, 60000, n.truckOffMs)) err += "truck_off_ms(500-60000) ";
+  if (http.hasArg("green_hold_ms") && !parseMs(http.arg("green_hold_ms"), 0, 10000, n.greenHoldMs)) err += "green_hold_ms(0-10000) ";
+  if (err.length()) { http.send(400, "text/plain", "bad value: " + err); return; }
+  cfg = n;
+  saveSettings();
+  Serial.printf("Config rev %lu from %s\n", (unsigned long)cfgRev, http.client().remoteIP().toString().c_str());
+  http.send(200, "application/json", configJson());
+}
+
+void handleConfigReset() {
+  if (!authorized()) return;
+  prefs.begin("rpb", false);
+  prefs.clear();
+  prefs.end();
+  defaultSettings();
+  cfgRev = 0;
+  Serial.println("Config reset to config.h defaults");
+  http.send(200, "application/json", configJson());
 }
 
 void onNetEvent(arduino_event_id_t event) {
@@ -328,7 +461,8 @@ void onNetEvent(arduino_event_id_t event) {
 void setup() {
   Serial.begin(115200);
   delay(200);
-  Serial.printf("\nRFID panel box %s fw %s (stand-alone)\n", DOOR_ID, FW_VERSION);
+  loadSettings();
+  Serial.printf("\nRFID panel box %s fw %s (stand-alone) cfg rev %lu\n", cfg.door, FW_VERSION, (unsigned long)cfgRev);
 
   // Relays first: red only, so the door is safe from power-up
   Wire.begin(I2C_SDA, I2C_SCL);
@@ -354,6 +488,11 @@ void setup() {
 
   http.on("/", handleRoot);
   http.on("/status", handleStatus);
+  http.on("/config", HTTP_GET, handleConfigGet);
+  http.on("/config", HTTP_POST, handleConfigPost);
+  http.on("/config/reset", HTTP_POST, handleConfigReset);
+  const char* hdrs[] = {"X-Api-Key"};
+  http.collectHeaders(hdrs, 1);
   http.onNotFound([]() { http.send(404, "text/plain", "not found"); });
   http.begin();
 

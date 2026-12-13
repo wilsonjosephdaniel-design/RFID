@@ -2,7 +2,7 @@
 #pragma once
 
 // ---- Door ----
-#define DOOR_ID        "door04"        // shows on the status page / JSON
+#define DOOR_ID        "door04"        // default; can be changed remotely (POST /config)
 
 // ---- Network (status page only - lights work without it) ----
 #define USE_STATIC_IP  false
@@ -11,6 +11,8 @@
 #define SUBNET_MASK    255, 255, 255, 0
 #define DNS_IP         192, 168, 1, 1
 #define HTTP_PORT      80              // http://<box-ip>/  and  /status
+
+// ---- Defaults below can be changed remotely and are then kept in flash ----
 
 // ---- Light timing (ms) ----
 #define TRUCK_ON_MS    2000   // truck must be seen this long before amber
@@ -25,3 +27,16 @@
 // Opto inputs read LOW when the input is driven (NPN sinking / contact closed).
 // Flip if a bench test reads backwards.
 #define INPUT_ACTIVE_LOW true
+
+// ---- Remote settings (POST /config) ----
+// Key and server IP live in secrets.h (not in git). Copy secrets.h.example.
+// No key = settings are read-only over the network.
+#if __has_include("secrets.h")
+#include "secrets.h"
+#endif
+#ifndef CONFIG_KEY
+#define CONFIG_KEY       ""
+#endif
+#ifndef CONFIG_SERVER_IP
+#define CONFIG_SERVER_IP ""   // e.g. "192.168.1.50" = only the company server may change settings
+#endif
