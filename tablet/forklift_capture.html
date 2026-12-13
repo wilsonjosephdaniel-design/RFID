@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Forklift capture</title>
+<!--
+  Forklift picture taker - test version, runs in Edge on the Windows tablet.
+  Polls the panel box status page. While the light is GREEN it takes a picture
+  every N seconds from the chosen camera (tablet camera now, HDMI capture card
+  later - it shows up in the camera list) and saves it to a folder you pick.
+  Open this file in Edge (double-click it). Settings are remembered on this tablet.
+-->
+<style>
+  :root { --bg:#f4f5f7; --fg:#1d232a; --mut:#5c6670; --card:#fff; --line:#d5dbe0;
+          --red:#c62828; --amb:#e0a000; --grn:#1a9e3a; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#14181c; --fg:#e8ecef; --mut:#9aa4ad; --card:#1e2429; --line:#323b43; } }
+  * { box-sizing:border-box }
+  body { margin:0; padding:16px; font:15px/1.4 system-ui,Segoe UI,sans-serif; background:var(--bg); color:var(--fg) }
+  h1 { font-size:20px; margin:0 0 12px }
+  .row { display:flex; gap:16px; flex-wrap:wrap }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; flex:1 1 340px }
+  label { display:block; font-size:13px; color:var(--mut); margin:8px 0 3px }
+  input, select, button { font:inherit; padding:8px 10px; border-radius:7px; border:1px solid var(--line);
+          background:var(--card); color:var(--fg); width:100% }
+  button { cursor:pointer; width:auto; margin:8px 8px 0 0; font-weight:600 }
+  button.go { background:var(--grn); color:#fff; border-color:var(--grn) }
+  video { width:100%; border-radius:8px; background:#000; aspect-ratio:16/9 }
+  .lamp { width:64px; height:64px; border-radius:50%; background:#555; display:inline-block; vertical-align:middle }
+  .big { font-size:22px; font-weight:700; margin-left:12px; vertical-align:middle }
+  .mut { color:var(--mut); font-size:13px }
+  #log { font:12px/1.5 Consolas,monospace; max-height:220px; overflow:auto; white-space:pre-wrap }
+  #thumbs { display:flex; gap:6px; flex-wrap:wrap; margin-top:8px }
+  #thumbs img { width:120px; border-radius:4px }
+</style>
+</head>
+<body>
+<h1>Forklift capture - test</h1>
+<div class="row">
+  <div class="card">
+    <span class="lamp" id="lamp"></span><span class="big" id="state">not started</span>
+    <div class="mut" id="sub">Pick a camera and a save folder, then press Start.</div>
+    <video id="vid" autoplay muted playsinline></video>
+    <div>
+      <button class="go" id="start">Start</button>
+      <button id="stop">Stop</button>
+      <button id="snap">Take one now</button>
+      <button id="force">Pretend green: off</button>
+    </div>
+    <div id="thumbs"></div>
+  </div>
+  <div class="card">
+    <label for="url">Panel box status URL</label>
+    <input id="url" placeholder="http://192.168.1.104/status">
+    <label for="match">Green when the reply contains</label>
+    <input id="match" value='"light":"green"'>
+    <label for="every">Picture every (seconds)</label>
+    <input id="every" type="number" min="1" max="600" value="5">
+    <label for="cam">Camera</label>
+    <select id="cam"></select>
+    <label for="door">Door name on the picture (blank = from the box)</label>
+    <input id="door" placeholder="door04">
+    <label>Save folder</label>
+    <button id="pick">Choose folder...</button> <span class="mut" id="folder">none - pictures go to Downloads</span>
+    <label>Last reply from the box</label>
+    <div class="mut" id="raw">-</div>
+    <label>Log</label>
+    <div id="log"></div>
+  </div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const S = {};                          // remembered settings
+const KEYS = ["url", "match", "every", "door", "cam"];
+function load() {
+  try { Object.assign(S, JSON.parse(localStorage.getItem("fc") || "{}")); } catch (e) {}
+  for (const k of KEYS) if (S[k] !== undefined && k !== "cam") $(k).value = S[k];
+}
+function save() {
+  for (const k of KEYS) S[k] = $(k).value;
+  try { localStorage.setItem("fc", JSON.stringify(S)); } catch (e) {}
+}
+function log(msg) {
+  const t = new Date().toLocaleTimeString();
+  $("log").textContent = `${t}  ${msg}\n` + $("log").textContent.slice(0, 6000);
+}
+
+let stream = null, dirHandle = null, running = false, force = false;
+let green = false, lastShot = 0, boxDoor = "", pollTimer = null, shotTimer = null, count = 0, failCount = 0;
+
+async function listCams() {
+  try {
+    // ask once so the browser reveals camera names
+    const tmp = await navigator.mediaDevices.getUserMedia({ video: true });
+    tmp.getTracks().forEach(t => t.stop());
+  } catch (e) { log("Camera blocked: " + e.message); }
+  const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "videoinput");
+  $("cam").innerHTML = "";
+  devs.forEach((d, i) => {
+    const o = document.createElement("option");
+    o.value = d.deviceId; o.textContent = d.label || `Camera ${i + 1}`;
+    $("cam").appendChild(o);
+  });
+  if (S.cam && devs.some(d => d.deviceId === S.cam)) $("cam").value = S.cam;
+  log(`${devs.length} camera(s) found`);
+}
+
+async function openCam() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { deviceId: $("cam").value ? { exact: $("cam").value } : undefined,
+             width: { ideal: 1920 }, height: { ideal: 1080 } } });
+  $("vid").srcObject = stream;
+  await $("vid").play().catch(() => {});
+  const s = stream.getVideoTracks()[0].getSettings();
+  log(`Camera on: ${s.width}x${s.height}`);
+}
+
+function stamp() {
+  const d = new Date(), p = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}-${p(d.getMinutes())}-${p(d.getSeconds())}`;
+}
+
+async function takePicture(why) {
+  const v = $("vid");
+  if (!v.videoWidth) { log("No camera picture yet"); return; }
+  const c = document.createElement("canvas");
+  c.width = v.videoWidth; c.height = v.videoHeight;
+  const g = c.getContext("2d");
+  g.drawImage(v, 0, 0);
+  const door = $("door").value || boxDoor || "door";
+  const label = `${door}  ${new Date().toLocaleString()}  ${why}`;
+  const fs = Math.max(18, Math.round(c.height / 30));
+  g.font = `bold ${fs}px Segoe UI, sans-serif`;
+  g.fillStyle = "rgba(0,0,0,.6)";
+  g.fillRect(0, c.height - fs * 1.6, g.measureText(label).width + fs, fs * 1.6);
+  g.fillStyle = "#fff";
+  g.fillText(label, fs / 2, c.height - fs * 0.45);
+  const blob = await new Promise(r => c.toBlob(r, "image/jpeg", 0.88));
+  const name = `${door}_${stamp()}_${String(++count).padStart(4, "0")}.jpg`;
+  try {
+    if (dirHandle) {
+      const f = await dirHandle.getFileHandle(name, { create: true });
+      const w = await f.createWritable(); await w.write(blob); await w.close();
+    } else {
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob); a.download = name; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    }
+    log("Saved " + name);
+    const im = document.createElement("img"); im.src = URL.createObjectURL(blob);
+    $("thumbs").prepend(im);
+    while ($("thumbs").children.length > 6) { URL.revokeObjectURL($("thumbs").lastChild.src); $("thumbs").lastChild.remove(); }
+  } catch (e) { log("Save failed: " + e.message); }
+}
+
+function show(state) {
+  const col = { green: "var(--grn)", red: "var(--red)", amber: "var(--amb)", offline: "#555" }[state] || "#555";
+  $("lamp").style.background = col;
+  $("state").textContent = state === "green" ? (force ? "GREEN (pretend) - taking pictures" : "GREEN - taking pictures")
+                         : state === "offline" ? "box not answering" : state.toUpperCase() + " - waiting";
+}
+
+async function poll() {
+  if (!running) return;
+  let state = "offline";
+  if ($("url").value) {
+    try {
+      const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 2500);
+      const r = await fetch($("url").value, { cache: "no-store", signal: ctl.signal });
+      clearTimeout(to);
+      const txt = await r.text();
+      $("raw").textContent = txt.slice(0, 300);
+      try { const j = JSON.parse(txt); if (j.door) boxDoor = j.door; } catch (e) {}
+      const isGreen = txt.replace(/\s+/g, "").includes($("match").value.replace(/\s+/g, ""));
+      state = isGreen ? "green" : /yellow|amber/i.test(txt) ? "amber" : "red";
+      if (failCount) log("Box answering again");
+      failCount = 0;
+    } catch (e) {
+      if (failCount++ === 0) log("Box not answering: " + e.message);
+    }
+  }
+  const nowGreen = force || state === "green";
+  if (nowGreen !== green) {
+    green = nowGreen;
+    log(green ? "Light went GREEN - start pictures" : "Light left green - stop pictures");
+    if (green) { lastShot = 0; tick(); }
+  }
+  show(force ? "green" : state);
+}
+
+function tick() {
+  if (!running || !green) return;
+  const every = Math.max(1, Number($("every").value) || 5) * 1000;
+  if (Date.now() - lastShot >= every - 50) { lastShot = Date.now(); takePicture("auto"); }
+}
+
+$("start").onclick = async () => {
+  save();
+  try { await openCam(); } catch (e) { log("Camera failed: " + e.message); return; }
+  running = true; green = false;
+  clearInterval(pollTimer); clearInterval(shotTimer);
+  pollTimer = setInterval(poll, 1000);
+  shotTimer = setInterval(tick, 250);
+  $("sub").textContent = `Watching ${$("url").value || "(no URL - use Pretend green)"} every 1 s`;
+  log("Started"); poll();
+};
+$("stop").onclick = () => {
+  running = false; green = false;
+  clearInterval(pollTimer); clearInterval(shotTimer);
+  show("offline"); $("state").textContent = "stopped"; log("Stopped");
+};
+$("snap").onclick = async () => { if (!stream) { try { await openCam(); } catch (e) { log(e.message); return; } } takePicture("manual"); };
+$("force").onclick = () => { force = !force; $("force").textContent = "Pretend green: " + (force ? "ON" : "off"); poll(); };
+$("pick").onclick = async () => {
+  if (!window.showDirectoryPicker) { log("This browser can't pick folders - use Edge. Saving to Downloads."); return; }
+  try { dirHandle = await window.showDirectoryPicker({ mode: "readwrite" }); $("folder").textContent = dirHandle.name; log("Saving to folder " + dirHandle.name); }
+  catch (e) { log("No folder chosen"); }
+};
+$("cam").onchange = async () => { save(); if (stream) try { await openCam(); } catch (e) { log(e.message); } };
+for (const k of ["url", "match", "every", "door"]) $(k).onchange = save;
+
+load();
+listCams();
+</script>
+</body>
+</html>
