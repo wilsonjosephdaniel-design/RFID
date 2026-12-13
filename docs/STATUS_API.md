@@ -1,4 +1,4 @@
-# Status + settings API - panel box (fw 2.1.0)
+# Status + settings API - panel box (fw 2.2.0)
 
 The box runs its own lights. Over the network you can look at it and change a few settings.
 Nothing here can turn on a light or the reader.
@@ -17,11 +17,12 @@ Find `<box-ip>` in the router's DHCP list (MAC starts with an Espressif prefix),
 ## /status JSON
 ```json
 {
-  "door": "door04", "fw": "2.1.0", "mac": "F4:12:FA:00:00:00", "ip": "192.168.1.104", "uptime_s": 5321,
+  "door": "door04", "fw": "2.2.0", "mac": "F4:12:FA:00:00:00", "ip": "192.168.1.104", "uptime_s": 5321,
   "state": "loading", "state_s": 42, "light": "green", "blink": false, "buzzer": false, "reader": true,
   "truck": true, "beam": true, "button": false, "ack": false, "maint": false,
   "di": [1,1,0,0,0,0,0,0], "relays": [0,0,1,0,0,1,0,0], "relay_ok": true,
-  "trucks": 7, "loads": 19, "alarms": 0, "cfg_rev": 3
+  "trucks": 7, "loads": 19, "alarms": 0, "cfg_rev": 3, "epoch": 1797163200,
+  "load_id": 142, "load_passes": 12, "load_pallets_est": 6, "last_load_id": 141
 }
 ```
 
@@ -36,6 +37,39 @@ Find `<box-ip>` in the router's DHCP list (MAC starts with an Espressif prefix),
 | `relay_ok` | false = relay board not answering - lights are NOT being driven. Treat as a fault |
 | `trucks` / `loads` / `alarms` | Counts since power-up (reset on reboot) |
 | `cfg_rev` | Settings revision; goes up on every saved change (0 = factory defaults) |
+| `epoch` | Box clock, UTC seconds (NTP). 0 = clock not set - use your own clock |
+| `load_id` / `load_passes` / `load_pallets_est` | The truck docked now (0 = none) |
+| `last_load_id` | Newest finished load - if it's higher than what you have, fetch `/loads` |
+
+## /loads - one record per truck (for trips vs RFID reads)
+A load starts when the truck is seen (amber) and ends when it leaves (red).
+A **pass** is one forklift trip through the beam. Breaks less than `trip_gap_ms` apart count as
+one pass (mast, then pallet). With one beam a pallet is usually 2 passes (in loaded, out empty),
+so `pallets_est = passes / passes_per_pallet`.
+
+`GET /loads?since=141` returns finished loads with id > 141 (box keeps the last 32, in RAM -
+lost on reboot, so poll at least every few minutes), plus the open one:
+```json
+{"door":"door04","uptime_s":86400,"epoch":1797163200,"passes_per_pallet":2,
+ "loads":[{"id":142,"open":false,"start_up_s":80000,"end_up_s":82410,
+   "start_epoch":1797156800,"end_epoch":1797159210,"dwell_s":2410,"wait_s":180,
+   "green_s":1325,"greens":36,"passes":36,"pallets_est":18,"alarms":0}],
+ "current":null}
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | Load number, unique per box (kept across reboots) |
+| `start_epoch` / `end_epoch` | UTC; 0 if the box has no clock - then use `start_up_s` / `end_up_s` with `uptime_s` |
+| `dwell_s` | Truck at the door (detention / dwell) |
+| `wait_s` | Docked to first green (waiting for a forklift); -1 = never went green |
+| `green_s` / `greens` | Total green time / number of green periods (reader on) |
+| `passes` / `pallets_est` | Forklift passes / estimated pallets |
+
+**Trips vs RFID reads (GielowONE):** take the RFID service's moves for this door's reader between
+`start_epoch` and `end_epoch` (or during green), count pallets, and compare with `pallets_est`.
+Flag the load when they differ - e.g. 18 pallets through the door, 16 read = 2 tags missed.
+A second beam later can give direction (in vs out) and make the count exact.
 
 ## Light logic (in the firmware)
 | Condition | Light | Reader (CH6) |
@@ -71,12 +105,16 @@ Saved in the board's flash, so they survive power loss. Take effect immediately,
 | `beep_ms` | 250 | 100-2000 | Alarm beep on time = off time (smaller = faster beeping) |
 | `alarm_max_ms` | 30000 | 1000-120000 | Alarm stops by itself after this (ACK stops it sooner) |
 | `blink_ms` | 500 | 200-2000 | Maint amber blink on time = off time |
+| `trip_min_ms` | 100 | 0-5000 | Beam breaks shorter than this are ignored |
+| `trip_gap_ms` | 1000 | 0-10000 | Breaks closer together than this = one pass |
+| `passes_per_pallet` | 2 | 1-2 | 2 with one beam (in + out); 1 if only loaded trips break it |
 
 `GET /config`:
 ```json
 {"door":"door04","chirp_on_truck":true,"alarm_beam_no_truck":true,"truck_on_ms":2000,
  "truck_off_ms":3000,"green_hold_ms":2000,"chirp_ms":200,"beep_ms":250,"alarm_max_ms":30000,
- "blink_ms":500,"rev":3,"writable":true}
+ "blink_ms":500,"trip_min_ms":100,"trip_gap_ms":1000,"passes_per_pallet":2,
+ "rev":3,"writable":true}
 ```
 
 `POST /config` - form-encoded, send only the fields you change. Every value is checked first; one bad value

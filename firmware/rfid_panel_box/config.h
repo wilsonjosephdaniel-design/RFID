@@ -27,6 +27,14 @@
 #define ALARM_MAX_MS   30000  // alarm stops by itself after this
 #define BLINK_MS       500    // maint amber blink: on / off time
 
+// Load log: forklift passes through the beam per truck
+#define TRIP_MIN_MS        100     // a break shorter than this is ignored
+#define TRIP_GAP_MS        1000    // breaks closer than this = same pass
+#define PASSES_PER_PALLET  2       // one beam: in loaded + out empty = 2
+
+// Clock for load times (UTC). "" = no clock, uptime only.
+#define NTP_SERVER         "pool.ntp.org"
+
 // ---- Inputs ----
 // Opto inputs read LOW when the input is driven (NPN sinking / contact closed).
 // Flip if a bench test reads backwards.

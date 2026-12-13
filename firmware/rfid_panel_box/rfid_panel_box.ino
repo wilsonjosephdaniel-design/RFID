@@ -47,9 +47,10 @@
 #include <WebServer.h>
 #include <Preferences.h>
 #include <esp_task_wdt.h>
+#include <time.h>
 #include "config.h"
 
-#define FW_VERSION "2.1.0"
+#define FW_VERSION "2.2.0"
 
 // ================= Board pins =================
 // Waveshare ESP32-S3-ETH-8DI-8RO wiki pin map. ETH_RST 39 still to confirm.
@@ -102,6 +103,7 @@ struct Settings {
   bool alarm;            // beep while beam broken at an empty door
   uint32_t truckOnMs, truckOffMs, greenHoldMs;
   uint32_t chirpMs, beepMs, alarmMaxMs, blinkMs;   // buzzer + maint blink
+  uint32_t tripMinMs, tripGapMs, passesPerPallet;  // beam pass counting
 };
 Settings cfg;
 uint32_t cfgRev = 0;     // bumps on every saved change
@@ -132,6 +134,29 @@ bool alarmSilenced = false;
 bool buzzerOn = false;
 
 uint32_t truckCount = 0, loadCount = 0, alarmCount = 0;
+
+// ---- Load log: one record per truck visit (dock -> leave) ----
+// A "pass" = one forklift trip through the beam. Breaks closer together
+// than tripGapMs merge into one pass (mast, then pallet).
+struct Load {
+  uint32_t id;
+  uint32_t startMs, endMs;      // endMs 0 = still docked
+  uint32_t firstGreenMs;        // 0 = never went green
+  uint32_t greenMs;             // total time green
+  uint32_t greens;              // number of green periods
+  uint32_t passes;
+  uint32_t alarms;
+};
+const int LOG_N = 32;
+Load loadLog[LOG_N];
+int logCount = 0;               // records in loadLog (oldest dropped)
+Load cur;
+bool curOpen = false;
+uint32_t nextLoadId = 1;        // kept in NVS so ids don't repeat after reboot
+uint32_t greenStartMs = 0;
+uint32_t passStartMs = 0, lastClearMs = 0;
+bool inPass = false, passCounted = false;
+bool timeOk = false;
 uint32_t lastRefreshMs = 0;
 bool netUp = false;
 
@@ -216,6 +241,71 @@ inline void setBit(uint8_t ch, bool on) {
 }
 
 // ================= Inputs =================
+// ================= Load log =================
+void countPass() {
+  if (!curOpen) return;
+  cur.passes++;
+  Serial.printf("Load %lu pass %lu\n", (unsigned long)cur.id, (unsigned long)cur.passes);
+}
+
+// Beam edges -> passes. Only counted while a truck is docked.
+void beamEdge(bool on, uint32_t now) {
+  if (on) {
+    if (!inPass || now - lastClearMs >= cfg.tripGapMs) {
+      inPass = true; passCounted = false; passStartMs = now;
+    }
+  } else {
+    lastClearMs = now;
+    if (inPass && !passCounted && now - passStartMs >= cfg.tripMinMs) {
+      passCounted = true;
+      countPass();
+    }
+  }
+}
+
+void startLoad(uint32_t now) {
+  memset(&cur, 0, sizeof(cur));
+  cur.id = nextLoadId++;
+  cur.startMs = now;
+  curOpen = true;
+  prefs.begin("rpb", false); prefs.putUInt("load_id", nextLoadId); prefs.end();
+  Serial.printf("Load %lu start\n", (unsigned long)cur.id);
+}
+
+void endLoad(uint32_t now) {
+  if (!curOpen) return;
+  cur.endMs = now ? now : 1;
+  if (logCount == LOG_N) { memmove(loadLog, loadLog + 1, sizeof(Load) * (LOG_N - 1)); logCount--; }
+  loadLog[logCount++] = cur;
+  curOpen = false;
+  Serial.printf("Load %lu end: %lu passes, ~%lu pallets\n", (unsigned long)cur.id,
+                (unsigned long)cur.passes, (unsigned long)(cur.passes / cfg.passesPerPallet));
+}
+
+// Wall clock from NTP if the network has it; 0 if unknown.
+uint32_t epochAt(uint32_t ms) {
+  if (!timeOk || !ms) return 0;
+  return (uint32_t)time(nullptr) - (millis() - ms) / 1000;
+}
+
+void appendLoadJson(String& out, const Load& l, uint32_t now) {
+  uint32_t green = l.greenMs + ((&l == &cur && state == S_LOADING) ? now - greenStartMs : 0);
+  uint32_t end = l.endMs ? l.endMs : now;
+  char b[360];
+  snprintf(b, sizeof(b),
+    "{\"id\":%lu,\"open\":%s,\"start_up_s\":%lu,\"end_up_s\":%lu,\"start_epoch\":%lu,\"end_epoch\":%lu,"
+    "\"dwell_s\":%lu,\"wait_s\":%ld,\"green_s\":%lu,\"greens\":%lu,"
+    "\"passes\":%lu,\"pallets_est\":%lu,\"alarms\":%lu}",
+    (unsigned long)l.id, l.endMs ? "false" : "true",
+    (unsigned long)(l.startMs / 1000), (unsigned long)(l.endMs / 1000),
+    (unsigned long)epochAt(l.startMs), (unsigned long)epochAt(l.endMs),
+    (unsigned long)((end - l.startMs) / 1000),
+    l.firstGreenMs ? (long)((l.firstGreenMs - l.startMs) / 1000) : -1L,
+    (unsigned long)(green / 1000), (unsigned long)l.greens,
+    (unsigned long)l.passes, (unsigned long)(l.passes / cfg.passesPerPallet), (unsigned long)l.alarms);
+  out += b;
+}
+
 bool readActive(uint8_t pin) {
   bool level = digitalRead(pin);
   return INPUT_ACTIVE_LOW ? (level == LOW) : (level == HIGH);
@@ -231,8 +321,8 @@ void readInputs(uint32_t now) {
       diStable[i] = a;
       Serial.printf("DI%d -> %d\n", i + 1, a);
       if (i == DI_TRUCK) truckEdgeMs = now;
-      if (i == DI_BEAM && !a) beamOffMs = now;
-      if (i == DI_BEAM && a) beamSeen = true;
+      if (i == DI_BEAM && !a) { beamOffMs = now; beamEdge(false, now); }
+      if (i == DI_BEAM && a)  { beamSeen = true; beamEdge(true, now); }
       if (i == DI_ACK && a) alarmSilenced = true;
     }
   }
@@ -242,12 +332,18 @@ void readInputs(uint32_t now) {
 void setState(State s, uint32_t now) {
   if (s == state) return;
   Serial.printf("State %s -> %s\n", stateName(state), stateName(s));
+  if (state == S_LOADING && curOpen) cur.greenMs += now - greenStartMs;
+  if (s == S_LOADING && curOpen) {
+    greenStartMs = now;
+    cur.greens++;
+    if (!cur.firstGreenMs) cur.firstGreenMs = now;
+  }
   if (s == S_DOCKED && state == S_EMPTY) {
     truckCount++;
     if (cfg.chirp) chirpUntilMs = now + cfg.chirpMs;
   }
   if (s == S_LOADING && state != S_LOADING) loadCount++;
-  if (s == S_BEAM_ALARM) { alarmCount++; alarmStartMs = now; alarmSilenced = false; }
+  if (s == S_BEAM_ALARM) { alarmCount++; if (curOpen) cur.alarms++; alarmStartMs = now; alarmSilenced = false; }
   state = s;
   stateSinceMs = now;
 }
@@ -258,6 +354,11 @@ void runLogic(uint32_t now) {
   uint32_t held = now - truckEdgeMs;
   if (raw && !truck && held >= cfg.truckOnMs)  truck = true;
   if (!raw && truck && held >= cfg.truckOffMs) truck = false;
+  if (truck && !curOpen) startLoad(now);
+  if (!truck && curOpen) {
+    if (state == S_LOADING) { cur.greenMs += now - greenStartMs; greenStartMs = now; }
+    endLoad(now);
+  }
 
   bool beam = diStable[DI_BEAM];
   bool beamHeld = beam || (beamSeen && now - beamOffMs < cfg.greenHoldMs);
@@ -322,7 +423,8 @@ String statusJson() {
     "\"truck\":%s,\"beam\":%s,\"button\":%s,\"ack\":%s,\"maint\":%s,"
     "\"di\":[%d,%d,%d,%d,%d,%d,%d,%d],"
     "\"relays\":[%d,%d,%d,%d,%d,%d,%d,%d],\"relay_ok\":%s,\"relay6_link\":%s,"
-    "\"trucks\":%lu,\"loads\":%lu,\"alarms\":%lu,\"cfg_rev\":%lu}",
+    "\"trucks\":%lu,\"loads\":%lu,\"alarms\":%lu,\"cfg_rev\":%lu,\"epoch\":%lu,"
+    "\"load_id\":%lu,\"load_passes\":%lu,\"load_pallets_est\":%lu,\"last_load_id\":%lu}",
     cfg.door, FW_VERSION, ETH.macAddress().c_str(), ETH.localIP().toString().c_str(),
     (unsigned long)(now / 1000), stateName(state), (unsigned long)((now - stateSinceMs) / 1000),
     lightName(light), lightBlink ? "true" : "false", buzzerOn ? "true" : "false",
@@ -336,8 +438,36 @@ String statusJson() {
     (relayMask >> 4) & 1, (relayMask >> 5) & 1, (relayMask >> 6) & 1, (relayMask >> 7) & 1,
     relayOk ? "true" : "false", relayLink() ? "true" : "false",
     (unsigned long)truckCount, (unsigned long)loadCount, (unsigned long)alarmCount,
-    (unsigned long)cfgRev);
+    (unsigned long)cfgRev, (unsigned long)epochAt(now),
+    (unsigned long)(curOpen ? cur.id : 0), (unsigned long)(curOpen ? cur.passes : 0),
+    (unsigned long)(curOpen ? cur.passes / cfg.passesPerPallet : 0),
+    (unsigned long)(logCount ? loadLog[logCount - 1].id : 0));
   return String(buf);
+}
+
+// GET /loads[?since=<id>] -> finished loads with id > since, plus the open one.
+void handleLoads() {
+  uint32_t since = http.hasArg("since") ? (uint32_t)http.arg("since").toInt() : 0;
+  uint32_t now = millis();
+  String out = "{\"door\":\"";
+  out += cfg.door;
+  out += "\",\"uptime_s\":"; out += now / 1000;
+  out += ",\"epoch\":"; out += epochAt(now);
+  out += ",\"passes_per_pallet\":"; out += cfg.passesPerPallet;
+  out += ",\"loads\":[";
+  bool first = true;
+  for (int i = 0; i < logCount; i++) {
+    if (loadLog[i].id <= since) continue;
+    if (!first) out += ",";
+    appendLoadJson(out, loadLog[i], now);
+    first = false;
+  }
+  out += "],\"current\":";
+  if (curOpen) appendLoadJson(out, cur, now); else out += "null";
+  out += "}";
+  http.sendHeader("Access-Control-Allow-Origin", "*");
+  http.sendHeader("Cache-Control", "no-store");
+  http.send(200, "application/json", out);
 }
 
 void handleStatus() {
@@ -348,7 +478,11 @@ void handleStatus() {
 
 void handleRoot() {
   const char* col = light == L_GREEN ? "#1a9e3a" : light == L_YELLOW ? "#e0a000" : "#c62828";
-  char buf[1600];
+  char loadLine[96] = "no truck";
+  if (curOpen) snprintf(loadLine, sizeof(loadLine), "load #%lu - %lu passes (~%lu pallets), docked %lus",
+    (unsigned long)cur.id, (unsigned long)cur.passes, (unsigned long)(cur.passes / cfg.passesPerPallet),
+    (unsigned long)((millis() - cur.startMs) / 1000));
+  char buf[1800];
   snprintf(buf, sizeof(buf),
     "<!doctype html><html><head><meta charset=utf-8>"
     "<meta name=viewport content='width=device-width,initial-scale=1'>"
@@ -361,9 +495,10 @@ void handleRoot() {
     "<tr><td>Reader trigger</td><td>%s</td></tr><tr><td>Maint key</td><td>%s</td></tr><tr><td>Buzzer</td><td>%s</td></tr>"
     "<tr><td>On-board outputs</td><td>%s</td></tr><tr><td>Relay-6CH (RS485)</td><td>%s</td></tr>"
     "<tr><td>Trucks / loads / alarms</td><td>%lu / %lu / %lu</td></tr>"
+    "<tr><td>This truck</td><td>%s</td></tr>"
     "<tr><td>Firmware</td><td>%s</td></tr><tr><td>MAC</td><td>%s</td></tr>"
     "<tr><td>Uptime</td><td>%lus</td></tr></table>"
-    "<p><a href=/status>JSON</a></p></body></html>",
+    "<p><a href=/status>JSON</a> &middot; <a href=/loads>Loads</a></p></body></html>",
     cfg.door, col, lightBlink ? ";opacity:.6" : "", cfg.door,
     lightName(light), stateName(state), (unsigned long)((millis() - stateSinceMs) / 1000),
     truck ? "yes" : "no", diStable[DI_BEAM] ? "broken" : "clear",
@@ -371,7 +506,7 @@ void handleRoot() {
     diStable[DI_MAINT] ? "ON" : "off", buzzerOn ? "on" : "off",
     relayOk ? "ok" : "NOT RESPONDING", relayLink() ? "answering" : "no reply",
     (unsigned long)truckCount, (unsigned long)loadCount, (unsigned long)alarmCount,
-    FW_VERSION, ETH.macAddress().c_str(), (unsigned long)(millis() / 1000));
+    loadLine, FW_VERSION, ETH.macAddress().c_str(), (unsigned long)(millis() / 1000));
   http.sendHeader("Cache-Control", "no-store");
   http.send(200, "text/html", buf);
 }
@@ -388,6 +523,9 @@ void defaultSettings() {
   cfg.beepMs = BEEP_MS;
   cfg.alarmMaxMs = ALARM_MAX_MS;
   cfg.blinkMs = BLINK_MS;
+  cfg.tripMinMs = TRIP_MIN_MS;
+  cfg.tripGapMs = TRIP_GAP_MS;
+  cfg.passesPerPallet = PASSES_PER_PALLET;
 }
 
 void loadSettings() {
@@ -404,8 +542,12 @@ void loadSettings() {
     cfg.beepMs      = prefs.getUInt("beep_ms", cfg.beepMs);
     cfg.alarmMaxMs  = prefs.getUInt("alarm_max", cfg.alarmMaxMs);
     cfg.blinkMs     = prefs.getUInt("blink_ms", cfg.blinkMs);
+    cfg.tripMinMs   = prefs.getUInt("trip_min", cfg.tripMinMs);
+    cfg.tripGapMs   = prefs.getUInt("trip_gap", cfg.tripGapMs);
+    cfg.passesPerPallet = prefs.getUInt("ppp", cfg.passesPerPallet);
     cfgRev          = prefs.getUInt("rev", 0);
   }
+  nextLoadId = prefs.getUInt("load_id", 1);
   prefs.end();
 }
 
@@ -421,20 +563,25 @@ void saveSettings() {
   prefs.putUInt("beep_ms", cfg.beepMs);
   prefs.putUInt("alarm_max", cfg.alarmMaxMs);
   prefs.putUInt("blink_ms", cfg.blinkMs);
+  prefs.putUInt("trip_min", cfg.tripMinMs);
+  prefs.putUInt("trip_gap", cfg.tripGapMs);
+  prefs.putUInt("ppp", cfg.passesPerPallet);
   prefs.putUInt("rev", ++cfgRev);
   prefs.end();
 }
 
 String configJson() {
-  char buf[420];
+  char buf[520];
   snprintf(buf, sizeof(buf),
     "{\"door\":\"%s\",\"chirp_on_truck\":%s,\"alarm_beam_no_truck\":%s,"
     "\"truck_on_ms\":%lu,\"truck_off_ms\":%lu,\"green_hold_ms\":%lu,"
     "\"chirp_ms\":%lu,\"beep_ms\":%lu,\"alarm_max_ms\":%lu,\"blink_ms\":%lu,"
+    "\"trip_min_ms\":%lu,\"trip_gap_ms\":%lu,\"passes_per_pallet\":%lu,"
     "\"rev\":%lu,\"writable\":%s}",
     cfg.door, cfg.chirp ? "true" : "false", cfg.alarm ? "true" : "false",
     (unsigned long)cfg.truckOnMs, (unsigned long)cfg.truckOffMs, (unsigned long)cfg.greenHoldMs,
     (unsigned long)cfg.chirpMs, (unsigned long)cfg.beepMs, (unsigned long)cfg.alarmMaxMs, (unsigned long)cfg.blinkMs,
+    (unsigned long)cfg.tripMinMs, (unsigned long)cfg.tripGapMs, (unsigned long)cfg.passesPerPallet,
     (unsigned long)cfgRev, strlen(CONFIG_KEY) ? "true" : "false");
   return String(buf);
 }
@@ -472,7 +619,8 @@ void handleConfigGet() {
 }
 
 // POST form fields (any subset): door, chirp_on_truck, alarm_beam_no_truck,
-// truck_on_ms, truck_off_ms, green_hold_ms, chirp_ms, beep_ms, alarm_max_ms, blink_ms. All checked before any are applied.
+// truck_on_ms, truck_off_ms, green_hold_ms, chirp_ms, beep_ms, alarm_max_ms, blink_ms,
+// trip_min_ms, trip_gap_ms, passes_per_pallet. All checked before any are applied.
 void handleConfigPost() {
   if (!authorized()) return;
   Settings n = cfg;
@@ -492,6 +640,9 @@ void handleConfigPost() {
   if (http.hasArg("beep_ms") && !parseMs(http.arg("beep_ms"), 100, 2000, n.beepMs)) err += "beep_ms(100-2000) ";
   if (http.hasArg("alarm_max_ms") && !parseMs(http.arg("alarm_max_ms"), 1000, 120000, n.alarmMaxMs)) err += "alarm_max_ms(1000-120000) ";
   if (http.hasArg("blink_ms") && !parseMs(http.arg("blink_ms"), 200, 2000, n.blinkMs)) err += "blink_ms(200-2000) ";
+  if (http.hasArg("trip_min_ms") && !parseMs(http.arg("trip_min_ms"), 0, 5000, n.tripMinMs)) err += "trip_min_ms(0-5000) ";
+  if (http.hasArg("trip_gap_ms") && !parseMs(http.arg("trip_gap_ms"), 0, 10000, n.tripGapMs)) err += "trip_gap_ms(0-10000) ";
+  if (http.hasArg("passes_per_pallet") && !parseMs(http.arg("passes_per_pallet"), 1, 2, n.passesPerPallet)) err += "passes_per_pallet(1-2) ";
   if (err.length()) { http.send(400, "text/plain", "bad value: " + err); return; }
   cfg = n;
   saveSettings();
@@ -503,6 +654,7 @@ void handleConfigReset() {
   if (!authorized()) return;
   prefs.begin("rpb", false);
   prefs.clear();
+  prefs.putUInt("load_id", nextLoadId);   // keep load ids unique
   prefs.end();
   defaultSettings();
   cfgRev = 0;
@@ -554,6 +706,7 @@ void setup() {
 
   http.on("/", handleRoot);
   http.on("/status", handleStatus);
+  http.on("/loads", handleLoads);
   http.on("/config", HTTP_GET, handleConfigGet);
   http.on("/config", HTTP_POST, handleConfigPost);
   http.on("/config/reset", HTTP_POST, handleConfigReset);
@@ -582,6 +735,9 @@ void loop() {
   rs485Read(now);
 
   netUp = ETH.linkUp() && ETH.localIP() != IPAddress(0, 0, 0, 0);
+  static bool ntpStarted = false;
+  if (netUp && !ntpStarted && strlen(NTP_SERVER)) { configTime(0, 0, NTP_SERVER); ntpStarted = true; }
+  if (!timeOk && time(nullptr) > 1700000000) { timeOk = true; Serial.println("Clock set (NTP)"); }
   http.handleClient();
   updateStatusLed();
 }
