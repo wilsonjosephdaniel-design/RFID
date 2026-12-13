@@ -25,27 +25,30 @@ inventory app only reads a status page from each box (`docs/STATUS_API.md`).
 | Ref | Part | Notes |
 |---|---|---|
 | K1 | Waveshare **ESP32-S3-POE-ETH-8DI-8RO** | 8 relays, 8 opto DI, W5500 Ethernet, **PoE-powered from SW1 P2**. Runs the firmware. |
-| U1 | WYUAN M-808EK UHF reader | TCP/IP, powered + data via SPL1. GPIO pin 12 GPI1+ = +12 V (TB1-6, F5); pin 11 GPI1− sinks to 0 V through TB3 diode D2 when B2 trips → reader triggers itself. Other GPIO pins empty. |
+| U1 | WYUAN M-808EK UHF reader | TCP/IP, powered + data via SPL1. GPIO pin 12 GPI1+ = +12 V always (TB1-6, F5); pin 11 GPI1− → K1 CH6 NO, CH6 C → 0 V. CH6 closes only while the light is GREEN → reader reads only then. Other GPIO pins empty. |
 | SW1 | GoodTop PoE+ 5-port switch | P1→SPL1, P2→K1, P5=uplink to plant network (C4 via gland G4) |
 | PSU1 | NDR-120-12 | 12 V → TB1 → stack lights, sensors, relay commons |
 | PSU2 | 48 V DIN supply (ships with SW1) | SW1 only |
 | SPL1 | REVODATA PS5712BG-25 PoE splitter | 12 V 3 A + data pigtail → U1 |
 | TB1 | 12 V distribution terminals | 3× +12 V, 3× 0 V |
-| B1 | DIHOOL M16 laser diffuse sensor, NPN NO, 3–80 cm | **truck present** → K1 DI1 (BN +12, BU 0 V, BK signal) |
-| B2 | JUTAI IRR-7M retro-reflective beam, relay out | **forklift beam** → NO to TB3 diode node → D1 → K1 DI2 and D2 → U1 GPI1−; COM to K1 DGND / 0 V (RD +12, BK 0 V, WH COM, GN NO, YE NC) |
-| HL1/HL2 | 12 V stack lights (R/A/G + buzzer), wired in parallel at TB2 | K1 CH1 red, CH2 amber, CH3 green, CH4 buzzer; relay commons jumpered to +12 V |
-| CS1 | Operator station (rev 9 proposal): S2 ACK/SILENCE, S3 MAINT key; S1 optional | K1 DI4 / DI5 used by fw 2.0.0. S1 (DI3) and its lamp (CH5) are only reported. Sheet W3 |
+| B1 | DIHOOL M16 laser diffuse sensor, NO, 3–80 cm (listing says NPN; meter it - PNP also works, see W3 option B) | **truck present** → K1 DI1 (BN +12, BU 0 V, BK signal) |
+| B2 | JUTAI IRR-7M retro-reflective beam, relay out | **forklift beam** → NO to K1 DI2, COM to K1 DGND / 0 V (RD +12, BK 0 V, WH COM, GN NO, YE NC) |
+| HL1/HL2 | 12 V stack lights (R/A/G + buzzer), wired in parallel at TB2 | K1 CH1 red, CH2 amber, CH3 green, CH4 buzzer; CH1-CH5 commons jumpered to +12 V. CH6 = reader trigger (C on 0 V, not jumpered) |
+| CS1 | Operator station (rev 9 proposal): S2 ACK/SILENCE, S3 MAINT key; S1 optional | K1 DI4 / DI5 used by fw 2.0.0. S1 (DI3) is only reported; its lamp is dropped. Sheet W3 |
 | TB0 / TB2 | AC entry terminals (L/N/PE) / lamp marshalling (rev 9 proposal) | Sheets W1 / W2 |
 
 ## Light logic (runs in the firmware)
-| Condition | Light | Buzzer (CH4) |
+| Condition | Light | Reader (CH6 → U1 pin 11) |
 |---|---|---|
-| MAINT key on (DI5) | amber blinking | off |
 | Power-up, first 2 s | red | off |
 | No truck | red | off |
-| No truck + beam broken | red | beeps up to 30 s, ACK (DI4) silences |
-| Truck docked (2 s steady) | amber | one chirp |
-| Truck + beam broken | green, held 2 s after the beam clears | off |
+| No truck + forklift beam broken | red | off |
+| Truck docked (2 s steady), beam clear | amber | off |
+| Truck + beam broken | green, held 2 s after the beam clears | **on** (pin 11 → 0 V, reader reads) |
+| MAINT key on (DI5) | amber blinking | off |
+
+Buzzer (CH4) is off by default. `config.h` can turn on a chirp when a truck docks and a beep while the
+beam is broken at an empty door (ACK on DI4 silences it).
 
 Truck must be gone 3 s before red. A cut truck-sensor wire reads "no truck" = red. Times and buzzer options
 are in `config.h`.
@@ -57,17 +60,16 @@ The on-board RGB LED shows red = no Ethernet, green = Ethernet up, amber = relay
 
 1. Flash, open Serial at 115200. You should see `RFID panel box door04 fw 2.0.0`, then `ETH IP ...`.
    CH1 (red) is on from power-up.
-2. Put a hand in front of B1 → `DI1 -> 1`; after 2 s `State empty -> docked`, CH2 amber, one chirp on CH4.
+2. Put a hand in front of B1 → `DI1 -> 1`; after 2 s `State empty -> docked`, CH1 off, CH2 amber.
    If it reads backwards, flip `INPUT_ACTIVE_LOW`.
-3. Keep B1 blocked, block the beam → `DI2 -> 1`, CH3 green. Clear it → amber again after 2 s.
+3. Keep B1 blocked, block the beam → `DI2 -> 1`, CH3 green and CH6 clicks. Clear it → amber, CH6 off after 2 s.
    Decide NO vs NC on the JUTAI so that "beam broken" = 1.
-4. Clear B1 → red after 3 s. Block the beam with no truck → red stays, CH4 beeps; press S2 → quiet.
+4. Clear B1 → red after 3 s. Block the beam with no truck → red stays, CH6 stays off.
 5. Turn S3 → amber blinks. Only one of CH1-CH3 is ever on.
 6. Browse to `http://<box-ip>/` → status page; `http://<box-ip>/status` → JSON. Unplug Ethernet → lights
    keep working.
-7. Reader GPI1: meter U1 pin 12 → TB1 0 V = 12 V. Block B2 → pin 11 drops to ~0.7 V, DI2 = 1, and the
-   reader starts an inventory (set GPI1 trigger mode in the reader's config tool). Unblock → DI2 = 0,
-   pin 11 floats up, reader stops. With B2 clear, DI2 must stay 0 (proves D1/D2 block the sneak path).
+7. Reader GPI1: meter U1 pin 12 → TB1 0 V = 12 V always. Pin 11 → 0 V only while green (CH6 closed).
+   Set GPI1 trigger mode in the reader's config tool: read while the input is on, stop when it goes off.
 
 ## Known unknowns (verify on the real board)
 - Physical terminal order of DI1–DI8 and the input common (DGND). The drawing bonds DGND to 0 V so the

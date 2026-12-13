@@ -14,9 +14,9 @@ Find `<box-ip>` in the router's DHCP list (MAC starts with an Espressif prefix),
 ```json
 {
   "door": "door04", "fw": "2.0.0", "mac": "F4:12:FA:00:00:00", "ip": "192.168.1.104", "uptime_s": 5321,
-  "state": "loading", "state_s": 42, "light": "green", "blink": false, "buzzer": false,
+  "state": "loading", "state_s": 42, "light": "green", "blink": false, "buzzer": false, "reader": true,
   "truck": true, "beam": true, "button": false, "ack": false, "maint": false,
-  "di": [1,1,0,0,0,0,0,0], "relays": [0,0,1,0,0,0,0,0], "relay_ok": true,
+  "di": [1,1,0,0,0,0,0,0], "relays": [0,0,1,0,0,1,0,0], "relay_ok": true,
   "trucks": 7, "loads": 19, "alarms": 0
 }
 ```
@@ -26,20 +26,22 @@ Find `<box-ip>` in the router's DHCP list (MAC starts with an Espressif prefix),
 | `state` | `boot` (first 2 s), `empty`, `docked`, `loading`, `maint`, `beam_no_truck` |
 | `state_s` | Seconds in the current state |
 | `light` / `blink` | `red` / `yellow` / `green`; `blink` true in maint |
+| `reader` | CH6 closed = reader GPI1 triggered (only while green) |
 | `truck` | Filtered truck present (2 s on, 3 s off). `di[0]` is the raw input |
 | `beam` | Forklift beam broken right now |
 | `relay_ok` | false = relay board not answering - lights are NOT being driven. Treat as a fault |
 | `trucks` / `loads` / `alarms` | Counts since power-up (reset on reboot) |
 
 ## Light logic (in the firmware)
-| Condition | Light | Buzzer |
+| Condition | Light | Reader (CH6) |
 |---|---|---|
-| MAINT key on (DI5) | amber blinking | off |
 | Power-up, first 2 s | red | off |
-| No truck | red | off |
-| No truck + beam broken | red | beeps, up to 30 s; ACK (DI4) silences (`ALARM_BEAM_NO_TRUCK`) |
-| Truck docked | amber | one chirp on arrival (`CHIRP_ON_TRUCK`) |
-| Truck + beam broken | green, held 2 s after the beam clears | off |
+| No truck (beam or not) | red | off |
+| Truck docked, beam clear | amber | off |
+| Truck + beam broken | green, held 2 s after the beam clears | on |
+| MAINT key on (DI5) | amber blinking | off |
+
+Buzzer is off by default; `CHIRP_ON_TRUCK` / `ALARM_BEAM_NO_TRUCK` in `config.h` turn it on.
 
 ## Polling from the inventory app
 - Poll each box's `/status` every 1-2 s from the app's **backend** and pass the result to the page.

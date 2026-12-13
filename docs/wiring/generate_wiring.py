@@ -369,8 +369,8 @@ def sheet_w1():
         ("413", "BK", "B2 BK beam 0 V (W3)"),
         ("306", "BK", "TB2-5 lamp com (W2)"),
         ("407", "BK", "CS1 contact com (W3)"),
-        ("308", "BK", "S1 lamp X2 − (W2)"),
-        (None, "BK", "spare (U1 alt 0 V, W4)"),
+        (None, "BK", "spare"),
+        ("417", "BK", "K1 CH6 C reader trigger (W2)"),
     ]
     for i, (num, c, txt) in enumerate(dest):
         y = ys[i]
@@ -423,11 +423,11 @@ def sheet_w1():
 
 
 # =====================================================================
-# W2  RELAY OUTPUTS: stack lights, buzzer, S1 lamp
+# W2  RELAY OUTPUTS: stack lights, buzzer, reader trigger
 # =====================================================================
 def sheet_w2():
-    s = Sheet("W2", "K1 RELAY OUTPUTS", "CH1-CH4 → TB2 → HL1 + HL2 stack lights · CH5 → S1 lamp · CH6-8 spare")
-    heading(s, 40, 60, "W2 · K1 relay outputs → stack lights, buzzer, S1 lamp",
+    s = Sheet("W2", "K1 RELAY OUTPUTS", "CH1-CH4 → TB2 → HL1 + HL2 stack lights · CH6 → U1 GPI1 trigger · CH5, CH7-8 spare")
+    heading(s, 40, 60, "W2 · K1 relay outputs → stack lights, buzzer, reader trigger",
             "Relay commons are jumpered to +12 V (fused F2). Relays switch +12 V out on NO. Tower common returns to 0 V.")
 
     # K1 relay section
@@ -436,14 +436,14 @@ def sheet_w2():
     s.part(kx, ky, kw, 8 * pitch + 40, "K1", "Waveshare ESP32-S3-POE-ETH-8DI-8RO",
            ["relay section · 10 A 250 VAC / 30 VDC", "TCA9554 @0x20, bit n = CHn+1"])
     tx = kx + kw
-    chs = ["RED lamp", "AMBER lamp", "GREEN lamp", "BUZZER", "S1 pilot lamp", "spare", "spare", "spare"]
+    chs = ["RED lamp", "AMBER lamp", "GREEN lamp", "BUZZER", "spare", "U1 trigger", "spare", "spare"]
     rows = {}
     for i in range(8):
         y0 = ky + 70 + i * pitch
         no, com, nc = y0, y0 + 26, y0 + 52
         rows[i] = (no, com, nc)
         s.text(kx + 14, com + 4, f"CH{i+1}", size=13, weight="bold")
-        s.text(kx + 70, com + 4, chs[i], size=10, color="#55606a" if i > 4 else "#1b2733")
+        s.text(kx + 70, com + 4, chs[i], size=10, color="#1b2733" if i in (0, 1, 2, 3, 5) else "#55606a")
         # contact symbol
         cx = tx - 70
         s.line(cx, com, cx + 24, no + 4, sw=1.6, layer="over")
@@ -534,21 +534,22 @@ def sheet_w2():
     s.text(1130, 890, "Cable W-HL2: tower lead or 18/5 SJOOW to G6", size=9, color="#55606a")
     s.text(1130, 905, "Lead too short → splice in IP67 JB at mast, keep colors", size=9, color="#55606a")
 
-    # S1 pilot lamp
-    no5 = rows[4][0]
-    s.wire([(tx, no5), (490, no5), (490, 725), (520, 725)], "RD", "305", tag_at=1)
-    s.gland(530, 742, "G7")
-    s.part(580, 660, 300, 130, "S1", "LOAD COMPLETE lamp (green)",
-           ["22 mm illuminated PB, 12 V LED", "X1 +  /  X2 −    contacts: W3"])
-    s.term(580, 725, "X1 +", "L"); s.term(580, 760, "X2 −", "L")
-    s.lamp(820, 740, "#30c050", "")
-    s.wire([(540, 725), (580, 725)], "RD", None)
-    s.wire([(580, 760), (555, 760), (555, 812), (600, 812)], "BK", "308", tag_at=1)
-    s.offsheet(600, 812, "TB1-13 0 V (W1)  ·  in cable W-CS (6-cond), see W3", right=True)
+    # CH6 reader trigger: dry contact, NOT on the +12 V COM jumpers
+    no6, com6 = rows[5][0], rows[5][1]
+    s.wire([(tx, no6), (520, no6)], "GN", "415", tag_at=0)
+    s.offsheet(520, no6, "U1 GPI1− pin 11 (W4)", right=True)
+    s.wire([(tx, com6), (500, com6), (500, com6 + 30), (520, com6 + 30)], "BK", "417", tag_at=0)
+    s.offsheet(520, com6 + 30, "TB1-14 0 V (W1)", right=True)
+    s.note_box(680, 650, 255, "CH6 = reader trigger", [
+        "Closes only while GREEN",
+        "  (truck AND forklift beam).",
+        "Pin 11 → 0 V → U1 reads.",
+        "CH6 C NOT on the 205 jumpers.",
+    ], size=9.5, gap=15)
 
     # Notes
     s.note_box(470, 842, 580, "Stack-light notes", [
-        "Lamp truth: firmware sets exactly ONE of CH1/CH2/CH3. CH4 = buzzer, CH5 = S1 lamp.",
+        "Lamp truth: firmware sets exactly ONE of CH1/CH2/CH3. CH4 = buzzer, CH6 = reader trigger.",
         "HL1 + HL2 in parallel at TB2 (one wire in, two out per level). 4-level terminals,",
         "  or 2 stacked 2-level terminals with a bridge. Each tower ≈ 3 W → F2 2 A is plenty.",
         "Tower common polarity: meter it. If the common must be +12 V (common-anode tower):",
@@ -615,26 +616,7 @@ def sheet_w3():
     s.wire([(320, 415), (640, 415), (640, 385), (680, 385)], "BK", "413", tag_at=0)
     s.wire([(680, 385), (700, 385)], "BK"); s.text(705, 389, "→ TB1-10 0V", size=9.5)
     s.wire([(320, 440), (720, 440), (720, 850), (kx, 850)], "WH", "403", tag_at=0)
-    # TB3: two diode terminals split the one B2 contact to K1 DI2 and U1 GPI1-
-    tx3, ty3 = 450, 448
-    s.part(tx3, ty3, 110, 96, "TB3", "1N4007", fill="#f4f7f9")
-    s.term(tx3, 465 + 10, None)
-    s.wire([(320, 465), (400, 465), (400, 475), (tx3, 475)], "GN", "402", tag_at=0)
-    nx = tx3 + 30
-    s.line(tx3 + 7, 475, nx, 475, sw=1.4, layer="over")
-    s.line(nx, 475, nx, 530, sw=1.4, layer="over")
-    s.dot(nx, 475)
-    for yy, ref in ((490, "D1"), (530, "D2")):
-        # cathode at the node, anode toward the input
-        s.line(nx, yy, nx + 18, yy, sw=1.4, layer="over")
-        s.raw(f'<polygon points="{nx+18},{yy} {nx+34},{yy-8} {nx+34},{yy+8}" fill="#26323d"/>', "over")
-        s.line(nx + 18, yy - 8, nx + 18, yy + 8, sw=2, layer="over")
-        s.line(nx + 34, yy, tx3 + 103, yy, sw=1.4, layer="over")
-        s.text(nx + 26, yy - 11, ref, size=8.5, anchor="middle", weight="bold", layer="over")
-        s.term(tx3 + 110, yy, None)
-    s.wire([(tx3 + 110, 490), (740, 490), (740, 300), (kx, 300)], "GN", "402A", tag_at=0)
-    s.wire([(tx3 + 110, 530), (578, 530), (578, 567), (445, 567)], "GN", None)
-    s.offsheet(445, 567, "415 → U1 GPI1− pin 11 (W4)", right=False)
+    s.wire([(320, 465), (740, 465), (740, 300), (kx, 300)], "GN", "402", tag_at=0)
     s.text(326, 506, "YE NC: insulate + fold back (spare)", size=9, color="#55606a")
     s.rect(330, 484, 18, 12, fill="#fff3d6", stroke="#7a4a00", sw=1, rx=2, layer="over")
 
@@ -664,33 +646,33 @@ def sheet_w3():
     s.glandbar(560, cy + 302, cy + 372, "G7")
     s.wire([(cx + 60, comy), (cx + 40, comy), (cx + 40, cy + 300 + 60), (610, cy + 360)], "BK", "407", tag_at=2)
     s.offsheet(610, cy + 360, "TB1-12 0 V", right=True)
-    s.text(cx + 20, cy + 395, "W-CS cores: BK 407 common · WH 404 · GN 405 · OR 406 · RD 305 lamp+ · BU 308 lamp− (W2)",
+    s.text(cx + 20, cy + 395, "W-CS cores: BK 407 common · WH 404 · GN 405 · OR 406 · 2 spare (S1 lamp not used in fw 2.0)",
            size=9, color="#55606a")
 
     # Notes / tables
     s.table(1090, 120, ["Input", "Device", "Closed / 1 means", "Wire"],
-            [["DI1", "B1 BK (NPN NO)", "truck present", "401"],
-             ["DI2", "B2 NO via D1 / COM", "beam broken*", "402A/403"],
-             ["DI3", "S1 13-14", "load complete pressed", "404"],
+            [["DI1", "B1 BK (NPN NO*)", "truck present", "401"],
+             ["DI2", "B2 NO / COM", "beam broken*", "402/403"],
+             ["DI3", "S1 13-14", "reported only", "404"],
              ["DI4", "S2 13-14", "ack / silence pressed", "405"],
              ["DI5", "S3 13-14", "maintenance ON", "406"],
              ["DI6-8", "—", "spare (dry contact to DGND)", "—"],
              ["DGND", "TB1-8", "bonded to 0 V", "206"],
-             ["U1 GPI1", "B2 NO via D2", "reader trigger (W4)", "415/416"]],
+             ["U1 GPI1", "K1 CH6 (W2)", "reader on = GREEN", "415/416"]],
             [60, 150, 210, 70], title="Input map")
     s.note_box(1090, 290, 560, "Why it fails safe", [
-        "B1 is NPN normally-open: cut cable / dead sensor reads 'no truck' → server shows RED.",
+        "B1 normally-open: cut cable / dead sensor reads 'no truck' → box shows RED.",
         "*B2 relay: pick NO or NC on the bench so 'beam broken' = 1. With NO + light-on,",
-        "  a cut cable reads 'beam clear' → reader stays idle (no false green).",
+        "  a cut cable reads 'beam clear' → no green, reader stays idle.",
         "S3 maint is maintained; key removable only in NORMAL.",
         "These inputs are NOT a safety circuit. Don't use them for machine guarding / E-stop.",
     ], size=9.5, gap=15)
     s.note_box(1090, 430, 560, "Bench test (README)  — do this before mounting", [
         "1. DGND→TB1 0 V landed (206). Hand in front of B1 → serial 'DI1 -> 1'.",
         "2. Block B2 → 'DI2' toggles. Move GN→YE (NC) if it reads backwards.",
-        "3. Press S1, S2; turn S3 → DI3/DI4/DI5 → 1, inputs JSON release/ack/maint true.",
+        "3. Press S2, turn S3 → DI4/DI5 → 1 (status page ack / maint).",
         "4. If every DI reads inverted, set INPUT_ACTIVE_LOW false in config.h.",
-        "5. Block B2 with reader in trigger mode → U1 starts reading (W4).",
+        "5. B1 + B2 both blocked → GREEN, CH6 clicks, U1 reads. B2 alone → no read.",
         "6. If a dry contact to DGND does NOT switch the opto, the board needs a",
         "   sourced input: see option B below.",
     ], size=9.5, gap=15)
@@ -699,14 +681,14 @@ def sheet_w3():
         "If DIn needs +V to switch (opto anode at DIn, cathode at DGND):",
         "  · DGND stays on 0 V (206).",
         "  · B2 WH COM and S1-S3 common (407) move from 0 V to +12 V (TB1-5/6).",
-        "  · B1 NPN can't source: swap to a PNP sensor (BK = +12 when target seen),",
-        "    e.g. the PNP Heschen from PO 1811, or add a 12 V interposing relay.",
-        "Mark the change on this sheet; firmware is unchanged.",
+        "  · Then B1 must be PNP (BK = +12 when target seen) - *meter it: BK to BU",
+        "    reads 12 V on target = PNP, BK to BN reads 12 V = NPN. Firmware unchanged.",
+        "Mark the change on this sheet.",
     ], size=9.5, gap=15)
-    s.note_box(1090, 770, 560, "Why TB3 diodes (one beam contact, two inputs)", [
-        "B2 has ONE relay contact. Tied straight to DI2 and GPI1−, the open contact leaves",
-        "+12 → GPI1 LED → K1 DI2 LED → 0 V in series: both can false-trigger. D1/D2 block it.",
-        "Contact closed: both cathodes at 0 V → DI2 = 1 and GPI1 on (≈ 0.7 V drop, fine).",
+    s.note_box(1090, 770, 560, "Reader trigger (rev 9b)", [
+        "B2 now goes ONLY to K1 DI2 (TB3 diodes removed). The reader is triggered by",
+        "K1 CH6, which closes only while the light is GREEN = truck AND forklift beam.",
+        "Beam broken at an empty door → light stays RED, reader does NOT read.",
         "B2 22/5 lead · B1 22/4 ext · CS1 18/6 SJOOW. Keep away from AC + coax.",
     ], size=9.5, gap=15)
     return s
@@ -788,7 +770,7 @@ def sheet_w4():
         s.term(gx, y, lab + ("" if used else "  —"), "L", color="#ffe9a8" if used else "#e9eef2")
     y11, y12 = gy + 40 + 10 * 18, gy + 40 + 11 * 18
     s.wire([(gx, y11), (gx - 30, y11), (gx - 30, 575), (gx + 10, 575)], "GN", "415", tag_at=0)
-    s.offsheet(gx + 10, 575, "TB3 D2 (W3)", right=True)
+    s.offsheet(gx + 10, 575, "K1 CH6 NO (W2)", right=True)
     s.wire([(gx, y12), (gx - 14, y12), (gx - 14, 605), (gx + 10, 605)], "RD", "416", tag_at=0)
     s.offsheet(gx + 10, 605, "TB1-6 +12 F5 (W1)", right=True)
     s.text(gx + 4, gy + 262 + 14, "— = leave empty", size=8.5, color="#55606a")
@@ -835,8 +817,8 @@ def sheet_w4():
     ], size=9.5, gap=16)
     s.note_box(1410, 640, 260, "GPI1 trigger", [
         "Pin 12 GPI1+ = +12 V always.",
-        "Pin 11 GPI1− → 0 V when the",
-        "  beam breaks (B2 via D2).",
+        "Pin 11 GPI1− → 0 V only when",
+        "  GREEN (K1 CH6 closes).",
         "Reader app: GPI1 trigger →",
         "  start inventory, stop on",
         "  release (+ hold 2-3 s).",
@@ -879,22 +861,20 @@ def sheet_w5():
         ["203", "PSU2 +V", "SW1 V+", "RD", "18", "W1"],
         ["204", "PSU2 −V", "SW1 V−", "BK", "18", "W1"],
         ["205", "TB1-2 (F2)", "K1 CH1 C", "RD", "18", "W2"],
-        ["205", "K1 CH1 C", "CH2 C, CH3 C, CH4 C, CH5 C", "RD", "18", "W2"],
+        ["205", "K1 CH1 C", "CH2 C, CH3 C, CH4 C, CH5 C (not CH6)", "RD", "18", "W2"],
         ["206", "TB1-8", "K1 DGND", "BK", "18", "W3"],
         ["301", "K1 CH1 NO", "TB2-1 → HL1/HL2 red", "RD", "18", "W2"],
         ["302", "K1 CH2 NO", "TB2-2 → HL1/HL2 amber", "OR/YE", "18", "W2"],
         ["303", "K1 CH3 NO", "TB2-3 → HL1/HL2 green", "GN", "18", "W2"],
         ["304", "K1 CH4 NO", "TB2-4 → HL1/HL2 buzzer", "WH", "18", "W2"],
-        ["305", "K1 CH5 NO", "G7 → S1 X1 (lamp +)", "RD", "18", "W2"],
         ["306", "TB1-11", "TB2-5 → HL1/HL2 common", "BK", "18", "W2"],
-        ["308", "TB1-13", "G7 → S1 X2 (lamp −)", "BU", "18", "W2"],
+        ["415", "K1 CH6 NO", "U1 GPIO 11 GPI1−", "GN", "22", "W2/W4"],
+        ["416", "TB1-6 (F5)", "U1 GPIO 12 GPI1+", "RD", "22", "W1/W4"],
+        ["417", "TB1-14", "K1 CH6 C", "BK", "22", "W1/W2"],
     ]
     rows2 = [
         ["401", "B1 BK (JB1)", "G3 → K1 DI1", "BK", "22", "W3"],
-        ["402", "B2 GN (NO)", "G2 → TB3 node (D1/D2 K)", "GN", "22", "W3"],
-        ["402A", "TB3 D1 anode", "K1 DI2", "GN", "18", "W3"],
-        ["415", "TB3 D2 anode", "U1 GPIO 11 GPI1−", "GN", "22", "W3/W4"],
-        ["416", "TB1-6 (F5)", "U1 GPIO 12 GPI1+", "RD", "22", "W1/W4"],
+        ["402", "B2 GN (NO)", "G2 → K1 DI2", "GN", "22", "W3"],
         ["403", "B2 WH (COM)", "G2 → K1 DGND", "WH", "22", "W3"],
         ["404", "S1 14", "G7 → K1 DI3", "WH", "18", "W3"],
         ["405", "S2 14", "G7 → K1 DI4", "GN", "18", "W3"],
@@ -929,11 +909,10 @@ def sheet_w5():
           ["TB1-3", "+12 F3 ½ A", "410 B1"], ["TB1-4", "+12 F4 ½ A", "412 B2"], ["TB1-5", "+12", "spare / U1 alt"],
           ["TB1-6", "+12 F5 ½ A", "416 U1 GPI1+"], ["TB1-7", "0 V feed", "202 PSU1 −V"], ["TB1-8", "0 V", "206 K1 DGND"],
           ["TB1-9", "0 V", "411 B1"], ["TB1-10", "0 V", "413 B2"], ["TB1-11", "0 V", "306 TB2-5"],
-          ["TB1-12", "0 V", "407 CS1 common"], ["TB1-13", "0 V", "308 S1 lamp −"], ["TB1-14", "0 V", "spare / U1 alt"],
+          ["TB1-12", "0 V", "407 CS1 common"], ["TB1-13", "0 V", "spare"], ["TB1-14", "0 V", "417 K1 CH6 C"],
           ["TB2-1", "red", "301 in / HL1 + HL2"], ["TB2-2", "amber", "302 in / HL1 + HL2"],
           ["TB2-3", "green", "303 in / HL1 + HL2"], ["TB2-4", "buzzer", "304 in / HL1 + HL2"],
-          ["TB2-5", "lamp com", "306 in / HL1 + HL2"],
-          ["TB3-D1", "diode → DI2", "402 K / 402A A"], ["TB3-D2", "diode → GPI1−", "402 K / 415 A"]]
+          ["TB2-5", "lamp com", "306 in / HL1 + HL2"]]
     s.table(x3, 110, ["Terminal", "Function", "Wires"], tb, [70, 90, 150], size=9.4, rowh=17.5,
             title="Terminal strips")
     gl = [["G1", "AC in 120 V", "18/3 or 14/3", "PG9"], ["G2", "B2 beam", "22/5", "PG7"],
@@ -948,14 +927,14 @@ def sheet_w5():
         "3. TB2 lamp marshalling (5 × 4-level terminals) so HL1 and HL2 each land on their own clamp.",
         "4. HL2 gets its own gland G6 (rev 8 shared G5 between two cables = not IP67).",
         "5. Operator control station CS1 (S1 load complete, S2 ack/silence, S3 maint key) on K1 DI3-DI5,",
-        "    S1 lamp on K1 CH5. New gland G7, cable W-CS 18/6. Wires 305, 308, 404-407.",
+        "    New gland G7, cable W-CS 18/6. Wires 404-407. (S1 lamp dropped in rev 9b, CH5 spare.)",
         "6. 48 V return gets its own number 204 (rev 8 used 203 for both legs). Sensor supplies 410-413.",
-        "7. Firmware 1.1.0: buzzer/pilot topics, blink states, server-presence fail-safe, /info fw + MAC.",
-        "8. B2 beam also triggers U1 GPI1 (pin 12 +12 V F5, pin 11 sinks via TB3 diode D2). Wires 402A, 415, 416.",
+        "7. Firmware 2.0.0 stand-alone: box runs R/A/G itself, read-only status page (no MQTT).",
+        "8. U1 GPI1 trigger: pin 12 +12 V (F5, 416); pin 11 → K1 CH6 NO (415), CH6 C → 0 V (417). Reads only on GREEN.",
     ], size=10, gap=16)
     s.note_box(40, 790, 1000, "Added parts for rev 9 (per box, not yet priced)", [
         "TB0: 2 × feed-thru + 1 × PE ground terminal, 2.5 mm² · TB1: 8 more terminals + 3 fused terminal holders",
-        "TB2: 5 × 4-level (quattro) terminals + end plate · jumper bars · PE stud kit · TB3: 2 × 1N4007 diode terminals",
+        "TB2: 5 × 4-level (quattro) terminals + end plate · jumper bars · PE stud kit",
         "CS1: 3-hole 22 mm IP65 station, green illuminated 12 V PB, yellow PB, 2-pos keyswitch, legend plates",
         "Cable: 18/6 SJOOW for CS1 · 18/5 for HL2 · 2 × PG9 glands (G6, G7) · fuses 2 A + 2 × 0.5 A (5×20)",
     ], size=10, gap=16)

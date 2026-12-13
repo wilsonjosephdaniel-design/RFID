@@ -16,13 +16,16 @@
     truck docked           -> amber
     truck + beam broken    -> green (held GREEN_HOLD_MS after the beam clears)
     beam with no truck     -> stays red (+ alarm beep if enabled)
+  Reader trigger: CH6 closes only while green -> pulls U1 GPI1- (pin 11)
+  to 0 V; GPI1+ (pin 12) sits at +12 V. Reader reads only when green.
 
   Relays (TCA9554)          Inputs (opto, GPIO 4-11)
     CH1 red lamp              DI1 B1 truck present
     CH2 amber lamp            DI2 B2 forklift beam
     CH3 green lamp            DI3 S1 pushbutton (reported only)
     CH4 buzzer                DI4 S2 ACK / SILENCE pushbutton
-    CH5-CH8 spare             DI5 S3 MAINT keyswitch
+    CH6 U1 GPI1 trigger       DI5 S3 MAINT keyswitch
+    CH5, CH7-CH8 spare
                               DI6-DI8 spare (reported only)
 
   Safety
@@ -64,6 +67,7 @@ const uint8_t DI_PINS[8] = {4, 5, 6, 7, 8, 9, 10, 11};
 #define RELAY_AMBER   1   // CH2
 #define RELAY_GREEN   2   // CH3
 #define RELAY_BUZZER  3   // CH4
+#define RELAY_READER  5   // CH6  dry contact: C = 0 V, NO = U1 pin 11
 #define DI_TRUCK      0   // DI1
 #define DI_BEAM       1   // DI2
 #define DI_BUTTON     2   // DI3
@@ -227,6 +231,7 @@ void updateOutputs(uint32_t now) {
   setBit(RELAY_AMBER,  lampOn && light == L_YELLOW);
   setBit(RELAY_GREEN,  lampOn && light == L_GREEN);
   setBit(RELAY_BUZZER, buzzerOn);
+  setBit(RELAY_READER, light == L_GREEN && relayOk);   // reader reads only on green
 
   bool refresh = now - lastRefreshMs >= RELAY_REFRESH_MS;
   if (refresh) lastRefreshMs = now;
@@ -253,7 +258,7 @@ String statusJson() {
   char buf[640];
   snprintf(buf, sizeof(buf),
     "{\"door\":\"%s\",\"fw\":\"%s\",\"mac\":\"%s\",\"ip\":\"%s\",\"uptime_s\":%lu,"
-    "\"state\":\"%s\",\"state_s\":%lu,\"light\":\"%s\",\"blink\":%s,\"buzzer\":%s,"
+    "\"state\":\"%s\",\"state_s\":%lu,\"light\":\"%s\",\"blink\":%s,\"buzzer\":%s,\"reader\":%s,"
     "\"truck\":%s,\"beam\":%s,\"button\":%s,\"ack\":%s,\"maint\":%s,"
     "\"di\":[%d,%d,%d,%d,%d,%d,%d,%d],"
     "\"relays\":[%d,%d,%d,%d,%d,%d,%d,%d],\"relay_ok\":%s,"
@@ -261,6 +266,7 @@ String statusJson() {
     DOOR_ID, FW_VERSION, ETH.macAddress().c_str(), ETH.localIP().toString().c_str(),
     (unsigned long)(now / 1000), stateName(state), (unsigned long)((now - stateSinceMs) / 1000),
     lightName(light), lightBlink ? "true" : "false", buzzerOn ? "true" : "false",
+    ((relayMask >> RELAY_READER) & 1) ? "true" : "false",
     truck ? "true" : "false", diStable[DI_BEAM] ? "true" : "false",
     diStable[DI_BUTTON] ? "true" : "false", diStable[DI_ACK] ? "true" : "false",
     diStable[DI_MAINT] ? "true" : "false",
@@ -291,7 +297,7 @@ void handleRoot() {
     "td{padding:3px 10px 3px 0}</style></head><body>"
     "<h2>%s</h2><div class=l></div><b>%s</b> - %s for %lus"
     "<table><tr><td>Truck</td><td>%s</td></tr><tr><td>Beam</td><td>%s</td></tr>"
-    "<tr><td>Maint key</td><td>%s</td></tr><tr><td>Buzzer</td><td>%s</td></tr>"
+    "<tr><td>Reader trigger</td><td>%s</td></tr><tr><td>Maint key</td><td>%s</td></tr><tr><td>Buzzer</td><td>%s</td></tr>"
     "<tr><td>Relay board</td><td>%s</td></tr>"
     "<tr><td>Trucks / loads / alarms</td><td>%lu / %lu / %lu</td></tr>"
     "<tr><td>Firmware</td><td>%s</td></tr><tr><td>MAC</td><td>%s</td></tr>"
@@ -300,6 +306,7 @@ void handleRoot() {
     DOOR_ID, col, lightBlink ? ";opacity:.6" : "", DOOR_ID,
     lightName(light), stateName(state), (unsigned long)((millis() - stateSinceMs) / 1000),
     truck ? "yes" : "no", diStable[DI_BEAM] ? "broken" : "clear",
+    ((relayMask >> RELAY_READER) & 1) ? "ON (reading)" : "off",
     diStable[DI_MAINT] ? "ON" : "off", buzzerOn ? "on" : "off",
     relayOk ? "ok" : "NOT RESPONDING",
     (unsigned long)truckCount, (unsigned long)loadCount, (unsigned long)alarmCount,

@@ -53,5 +53,8 @@ Stand-alone firmware 2.0.0 (Dec 2026)
 - Owner scoped this part to the Waveshare, stack lights and sensors only. No reader, MERP or RFID service link.
 - Box runs the logic: red no truck, amber docked, green truck + beam, amber blink in maint. MQTT removed.
 - Inventory app gets a read-only view: poll `http://<box-ip>/status` (docs/STATUS_API.md).
-- Reader GPI1 wiring kept (it's just wires, no communication) - remove if not wanted.
-- S1 LOAD COMPLETE and its lamp have no job in stand-alone mode; S2 ACK silences the beam alarm, S3 MAINT kept.
+- Reader GPI1 now driven by K1 CH6 (closes only on GREEN = truck AND beam). TB3 diode split removed;
+  B2 goes only to DI2. Pin 12 +12 V always, pin 11 → 0 V on green.
+- Buzzer chirp/alarm default off (owner: red on, everything else off).
+- B1 type: listing says NPN NO, owner thinks PNP NO. Meter BK on the bench; W3 option B covers PNP.
+- S1 LOAD COMPLETE and its lamp (dropped, CH5 spare) have no job in stand-alone mode; S2 ACK silences the beam alarm, S3 MAINT kept.
