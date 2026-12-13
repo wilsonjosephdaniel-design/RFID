@@ -41,7 +41,8 @@ Find `<box-ip>` in the router's DHCP list (MAC starts with an Espressif prefix),
 | Truck + beam broken | green, held 2 s after the beam clears | on |
 | MAINT key on (DI5) | amber blinking | off |
 
-Buzzer is off by default; `CHIRP_ON_TRUCK` / `ALARM_BEAM_NO_TRUCK` in `config.h` turn it on.
+Buzzer: chirp when a truck docks; beep (max 30 s, ACK silences) while the beam is broken with no truck.
+Turn off with `CHIRP_ON_TRUCK` / `ALARM_BEAM_NO_TRUCK` in `config.h`.
 
 ## Polling from the inventory app
 - Poll each box's `/status` every 1-2 s from the app's **backend** and pass the result to the page.

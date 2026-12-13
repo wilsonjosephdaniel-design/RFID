@@ -18,8 +18,8 @@
 #define GREEN_HOLD_MS  2000   // stay green this long after the beam clears
 
 // ---- Buzzer ----
-#define CHIRP_ON_TRUCK       false  // short chirp when a trailer docks
-#define ALARM_BEAM_NO_TRUCK  false  // beep while beam is broken at an empty door
+#define CHIRP_ON_TRUCK       true   // short chirp when a trailer docks
+#define ALARM_BEAM_NO_TRUCK  true   // beep while beam is broken at an empty door
 
 // ---- Inputs ----
 // Opto inputs read LOW when the input is driven (NPN sinking / contact closed).

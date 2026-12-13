@@ -47,8 +47,9 @@ inventory app only reads a status page from each box (`docs/STATUS_API.md`).
 | Truck + beam broken | green, held 2 s after the beam clears | **on** (pin 11 → 0 V, reader reads) |
 | MAINT key on (DI5) | amber blinking | off |
 
-Buzzer (CH4) is off by default. `config.h` can turn on a chirp when a truck docks and a beep while the
-beam is broken at an empty door (ACK on DI4 silences it).
+Buzzer (CH4): one short chirp when a truck docks (red → yellow), and a beep while the forklift beam is
+broken at an empty door (red) - up to 30 s, ACK button (DI4) silences it. Turn either off in `config.h`
+(`CHIRP_ON_TRUCK`, `ALARM_BEAM_NO_TRUCK`).
 
 Truck must be gone 3 s before red. A cut truck-sensor wire reads "no truck" = red. Times and buzzer options
 are in `config.h`.
@@ -60,11 +61,11 @@ The on-board RGB LED shows red = no Ethernet, green = Ethernet up, amber = relay
 
 1. Flash, open Serial at 115200. You should see `RFID panel box door04 fw 2.0.0`, then `ETH IP ...`.
    CH1 (red) is on from power-up.
-2. Put a hand in front of B1 → `DI1 -> 1`; after 2 s `State empty -> docked`, CH1 off, CH2 amber.
+2. Put a hand in front of B1 → `DI1 -> 1`; after 2 s `State empty -> docked`, CH1 off, CH2 amber, one chirp on CH4.
    If it reads backwards, flip `INPUT_ACTIVE_LOW`.
 3. Keep B1 blocked, block the beam → `DI2 -> 1`, CH3 green and CH6 clicks. Clear it → amber, CH6 off after 2 s.
    Decide NO vs NC on the JUTAI so that "beam broken" = 1.
-4. Clear B1 → red after 3 s. Block the beam with no truck → red stays, CH6 stays off.
+4. Clear B1 → red after 3 s. Block the beam with no truck → red stays, CH6 stays off, CH4 beeps; press S2 → quiet.
 5. Turn S3 → amber blinks. Only one of CH1-CH3 is ever on.
 6. Browse to `http://<box-ip>/` → status page; `http://<box-ip>/status` → JSON. Unplug Ethernet → lights
    keep working.

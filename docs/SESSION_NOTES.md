@@ -55,6 +55,6 @@ Stand-alone firmware 2.0.0 (Dec 2026)
 - Inventory app gets a read-only view: poll `http://<box-ip>/status` (docs/STATUS_API.md).
 - Reader GPI1 now driven by K1 CH6 (closes only on GREEN = truck AND beam). TB3 diode split removed;
   B2 goes only to DI2. Pin 12 +12 V always, pin 11 → 0 V on green.
-- Buzzer chirp/alarm default off (owner: red on, everything else off).
+- Buzzer: owner wants it - chirp on dock + beep on beam at empty door (ACK silences), both on.
 - B1 type: listing says NPN NO, owner thinks PNP NO. Meter BK on the bench; W3 option B covers PNP.
 - S1 LOAD COMPLETE and its lamp (dropped, CH5 spare) have no job in stand-alone mode; S2 ACK silences the beam alarm, S3 MAINT kept.
