@@ -2,29 +2,24 @@
 #pragma once
 
 // ---- Door ----
-#define DOOR_ID        "door04"        // MQTT base = dock/<DOOR_ID>
+#define DOOR_ID        "door04"        // shows on the status page / JSON
 
-// ---- Broker (Mosquitto on the server) ----
-#define MQTT_HOST      "192.168.1.50"
-#define MQTT_PORT      1883
-#define MQTT_USER      ""
-#define MQTT_PASS      ""
-
-// C# service publishes "online" (retained) here and sets LWT "offline".
-// If it goes "offline" the box drops to the fail-safe light even though the
-// broker is still up. Set to "" to disable.
-#define SERVER_STATUS_TOPIC  "dock/server/status"
-
-// Optional: fail-safe if no light/set arrives for this long (ms).
-// 0 = off. If you use it, have the server re-send light/set every ~20 s.
-#define LIGHT_CMD_TIMEOUT_MS 0
-
-// ---- Network ----
+// ---- Network (status page only - lights work without it) ----
 #define USE_STATIC_IP  false
 #define STATIC_IP      192, 168, 1, 104
 #define GATEWAY_IP     192, 168, 1, 1
 #define SUBNET_MASK    255, 255, 255, 0
 #define DNS_IP         192, 168, 1, 1
+#define HTTP_PORT      80              // http://<box-ip>/  and  /status
+
+// ---- Light timing (ms) ----
+#define TRUCK_ON_MS    2000   // truck must be seen this long before amber
+#define TRUCK_OFF_MS   3000   // truck must be gone this long before red
+#define GREEN_HOLD_MS  2000   // stay green this long after the beam clears
+
+// ---- Buzzer ----
+#define CHIRP_ON_TRUCK       true   // short chirp when a trailer docks
+#define ALARM_BEAM_NO_TRUCK  true   // beep while beam is broken at an empty door
 
 // ---- Inputs ----
 // Opto inputs read LOW when the input is driven (NPN sinking / contact closed).

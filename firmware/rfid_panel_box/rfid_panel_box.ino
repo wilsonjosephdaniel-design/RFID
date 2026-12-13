@@ -2,37 +2,45 @@
   RFID Panel Box firmware - Waveshare ESP32-S3-POE-ETH-8DI-8RO
   ---------------------------------------------------------------
   Board package : esp32 by Espressif Systems 3.x (W5500 Ethernet via ETH.h)
-  Library       : PubSubClient 2.8
+  Libraries     : none beyond the core
   Board         : ESP32S3 Dev Module, USB CDC On Boot = Enabled
 
-  The box is "dumb": it reports inputs and shows whatever light the
-  server tells it to. All door logic lives in the C# service.
-  Per-door settings live in config.h. Full topic list: docs/MQTT_CONTRACT.md
+  Stand-alone: the box reads its sensors and runs the stack light itself.
+  No server, broker or reader is needed. The network is only used for a
+  read-only status page (http://<ip>/) and JSON (http://<ip>/status) that
+  the inventory app can show. See docs/STATUS_API.md.
+
+  Light logic
+    MAINT key on           -> amber blinking
+    no truck               -> red
+    truck docked           -> amber
+    truck + beam broken    -> green (held GREEN_HOLD_MS after the beam clears)
+    beam with no truck     -> stays red (+ alarm beep if enabled)
 
   Relays (TCA9554)          Inputs (opto, GPIO 4-11)
     CH1 red lamp              DI1 B1 truck present
     CH2 amber lamp            DI2 B2 forklift beam
-    CH3 green lamp            DI3 S1 LOAD COMPLETE pushbutton
+    CH3 green lamp            DI3 S1 pushbutton (reported only)
     CH4 buzzer                DI4 S2 ACK / SILENCE pushbutton
-    CH5 S1 button lamp        DI5 S3 MAINT keyswitch
-    CH6-CH8 spare             DI6-DI8 spare
+    CH5-CH8 spare             DI5 S3 MAINT keyswitch
+                              DI6-DI8 spare (reported only)
 
   Safety
-    - Exactly one lamp relay on at a time (steady or blinking).
-    - Red on boot; red when broker or C# service is gone for 10 s.
-    - Buzzer and S1 lamp go off in fail-safe; buzzer self-stops after 30 s.
+    - Exactly one lamp relay on at a time.
+    - Red on boot until the truck sensor has been read steadily.
+    - Cut truck-sensor wire reads "no truck" -> red.
+    - Buzzer never sounds longer than 30 s per event.
 */
 
 #include <Arduino.h>
-#include <WiFi.h>      // provides WiFiClient; runs over Ethernet in core 3.x
 #include <ETH.h>
 #include <SPI.h>
 #include <Wire.h>
-#include <PubSubClient.h>
+#include <WebServer.h>
 #include <esp_task_wdt.h>
 #include "config.h"
 
-#define FW_VERSION "1.1.0"
+#define FW_VERSION "2.0.0"
 
 // ================= Board pins =================
 // Waveshare ESP32-S3-ETH-8DI-8RO wiki pin map. ETH_RST 39 still to confirm.
@@ -56,51 +64,71 @@ const uint8_t DI_PINS[8] = {4, 5, 6, 7, 8, 9, 10, 11};
 #define RELAY_AMBER   1   // CH2
 #define RELAY_GREEN   2   // CH3
 #define RELAY_BUZZER  3   // CH4
-#define RELAY_PILOT   4   // CH5  S1 button lamp
 #define DI_TRUCK      0   // DI1
 #define DI_BEAM       1   // DI2
-#define DI_RELEASE    2   // DI3  S1 load complete
-#define DI_ACK        3   // DI4  S2 ack / silence
-#define DI_MAINT      4   // DI5  S3 maintenance key
+#define DI_BUTTON     2   // DI3
+#define DI_ACK        3   // DI4
+#define DI_MAINT      4   // DI5
 
-// ================= Timing / safety =================
-const uint32_t DEBOUNCE_MS     = 50;
-const uint32_t HEARTBEAT_MS    = 30000;
-const uint32_t RECONNECT_MS    = 5000;
-const uint32_t FAILSAFE_MS     = 10000;  // broker unreachable this long -> fail-safe
-const uint32_t BLINK_MS        = 500;    // lamp / pilot blink half-period
-const uint32_t BEEP_MS         = 250;    // buzzer beep half-period
-const uint32_t CHIRP_MS        = 150;
-const uint32_t BUZZER_MAX_MS   = 30000;  // buzzer never sounds longer than this per command
-const uint32_t RELAY_REFRESH_MS = 1000;  // rewrite expander in case it reset
-const uint32_t WDT_TIMEOUT_S   = 20;
+// ================= Timing =================
+const uint32_t DEBOUNCE_MS      = 50;
+const uint32_t BLINK_MS         = 500;    // lamp blink half-period
+const uint32_t BEEP_MS          = 250;    // alarm beep half-period
+const uint32_t CHIRP_MS         = 200;
+const uint32_t BUZZER_MAX_MS    = 30000;  // per event
+const uint32_t RELAY_REFRESH_MS = 1000;   // rewrite expander in case it reset
+const uint32_t WDT_TIMEOUT_S    = 20;
 
-enum Light  { L_OFF, L_RED, L_YELLOW, L_GREEN };
-enum Mode   { M_OFF, M_ON, M_BLINK, M_BEEP, M_CHIRP };
-const Light FAILSAFE_LIGHT = L_RED;      // never leave green on without the server
+enum Light { L_RED, L_YELLOW, L_GREEN };
+enum State { S_BOOT, S_EMPTY, S_DOCKED, S_LOADING, S_MAINT, S_BEAM_ALARM };
 
 // ================= State =================
-const String BASE = String("dock/") + DOOR_ID;
-WiFiClient netClient;
-PubSubClient mqtt(netClient);
+WebServer http(HTTP_PORT);
 
 uint8_t relayMask = 0, lastWrittenMask = 0xFF;
 bool relayOk = false;
 
-Light currentLight = L_OFF;
-bool lightBlink = false;
-Mode buzzerMode = M_OFF;
-Mode pilotMode = M_OFF;
-uint32_t buzzerStartMs = 0;
-
-bool failsafe = false;
-const char* failsafeReason = "boot";
-
 bool diRaw[8], diStable[8];
 uint32_t diChangeMs[8];
 
-uint32_t lastLinkMs = 0, lastReconnectMs = 0, lastHeartbeatMs = 0;
-uint32_t lastCmdMs = 0, lastRefreshMs = 0;
+bool truck = false;               // filtered truck-present
+uint32_t truckEdgeMs = 0;         // when raw truck last changed
+uint32_t beamOffMs = 0;           // when the beam last cleared
+bool beamSeen = false;
+
+State state = S_BOOT;
+uint32_t stateSinceMs = 0;
+Light light = L_RED;
+bool lightBlink = false;
+
+uint32_t chirpUntilMs = 0;
+uint32_t alarmStartMs = 0;
+bool alarmSilenced = false;
+bool buzzerOn = false;
+
+uint32_t truckCount = 0, loadCount = 0, alarmCount = 0;
+uint32_t lastRefreshMs = 0;
+bool netUp = false;
+
+// ================= Names =================
+const char* lightName(Light l) {
+  switch (l) {
+    case L_YELLOW: return "yellow";
+    case L_GREEN:  return "green";
+    default:       return "red";
+  }
+}
+
+const char* stateName(State s) {
+  switch (s) {
+    case S_EMPTY:      return "empty";
+    case S_DOCKED:     return "docked";
+    case S_LOADING:    return "loading";
+    case S_MAINT:      return "maint";
+    case S_BEAM_ALARM: return "beam_no_truck";
+    default:           return "boot";
+  }
+}
 
 // ================= Relays (TCA9554) =================
 bool tcaWrite(uint8_t reg, uint8_t val) {
@@ -123,141 +151,13 @@ inline void setBit(uint8_t ch, bool on) {
   if (on) relayMask |= (1 << ch); else relayMask &= ~(1 << ch);
 }
 
-// ================= Names =================
-const char* colorName(Light l) {
-  switch (l) {
-    case L_RED:    return "red";
-    case L_YELLOW: return "yellow";
-    case L_GREEN:  return "green";
-    default:       return "off";
-  }
-}
-
-String lightState() {
-  String s = colorName(currentLight);
-  if (lightBlink && currentLight != L_OFF) s += "_blink";
-  return s;
-}
-
-const char* modeName(Mode m) {
-  switch (m) {
-    case M_ON:    return "on";
-    case M_BLINK: return "blink";
-    case M_BEEP:  return "beep";
-    case M_CHIRP: return "chirp";
-    default:      return "off";
-  }
-}
-
-// ================= Outputs =================
-void publishLight() {
-  if (mqtt.connected()) mqtt.publish((BASE + "/light").c_str(), lightState().c_str(), true);
-}
-
-void publishBuzzer() {
-  if (mqtt.connected()) mqtt.publish((BASE + "/buzzer").c_str(), modeName(buzzerMode), true);
-}
-
-void publishPilot() {
-  if (mqtt.connected()) mqtt.publish((BASE + "/pilot").c_str(), modeName(pilotMode), true);
-}
-
-// Interlock: the three lamp bits are only ever set here, one at a time.
-void setLight(Light l, bool blink) {
-  currentLight = l;
-  lightBlink = blink && l != L_OFF;
-  publishLight();
-  Serial.printf("Light -> %s\n", lightState().c_str());
-}
-
-void setBuzzer(Mode m) {
-  buzzerMode = m;
-  buzzerStartMs = millis();
-  publishBuzzer();
-  Serial.printf("Buzzer -> %s\n", modeName(m));
-}
-
-void setPilot(Mode m) {
-  pilotMode = m;
-  publishPilot();
-  Serial.printf("Pilot -> %s\n", modeName(m));
-}
-
-void enterFailsafe(const char* reason) {
-  failsafe = true;
-  failsafeReason = reason;
-  Serial.printf("Fail-safe (%s)\n", reason);
-  setLight(FAILSAFE_LIGHT, false);
-  setBuzzer(M_OFF);
-  setPilot(M_OFF);
-}
-
-// Turns modes into relay bits. Called every loop.
-void updateOutputs(uint32_t now) {
-  bool blinkPhase = (now / BLINK_MS) % 2 == 0;
-
-  bool lampOn = !lightBlink || blinkPhase;
-  uint8_t lampCh = 0xFF;
-  if (currentLight == L_RED)    lampCh = RELAY_RED;
-  if (currentLight == L_YELLOW) lampCh = RELAY_AMBER;
-  if (currentLight == L_GREEN)  lampCh = RELAY_GREEN;
-  setBit(RELAY_RED,   lampOn && lampCh == RELAY_RED);
-  setBit(RELAY_AMBER, lampOn && lampCh == RELAY_AMBER);
-  setBit(RELAY_GREEN, lampOn && lampCh == RELAY_GREEN);
-
-  uint32_t bt = now - buzzerStartMs;
-  if (buzzerMode == M_CHIRP && bt >= CHIRP_MS) setBuzzer(M_OFF);
-  if ((buzzerMode == M_ON || buzzerMode == M_BEEP) && bt >= BUZZER_MAX_MS) setBuzzer(M_OFF);
-  bool buzz = buzzerMode == M_ON || buzzerMode == M_CHIRP ||
-              (buzzerMode == M_BEEP && (bt / BEEP_MS) % 2 == 0);
-  setBit(RELAY_BUZZER, buzz);
-
-  setBit(RELAY_PILOT, pilotMode == M_ON || (pilotMode == M_BLINK && blinkPhase));
-
-  bool refresh = now - lastRefreshMs >= RELAY_REFRESH_MS;
-  if (refresh) lastRefreshMs = now;
-  writeRelays(refresh);
-}
-
-// On-board LED: red = no link, blue = link but no MQTT,
-// green = online, amber = online but in fail-safe.
-void updateStatusLed(bool netUp) {
-  static uint8_t last = 0xFF;
-  uint8_t s = !netUp ? 0 : !mqtt.connected() ? 1 : failsafe ? 3 : 2;
-  if (s == last) return;
-  last = s;
-  switch (s) {
-    case 0: rgbLedWrite(STATUS_LED_PIN, 24, 0, 0); break;
-    case 1: rgbLedWrite(STATUS_LED_PIN, 0, 0, 24); break;
-    case 2: rgbLedWrite(STATUS_LED_PIN, 0, 24, 0); break;
-    case 3: rgbLedWrite(STATUS_LED_PIN, 24, 10, 0); break;
-  }
-}
-
 // ================= Inputs =================
-void publishInputs() {
-  if (!mqtt.connected()) return;
-  char buf[200];
-  snprintf(buf, sizeof(buf),
-           "{\"truck\":%s,\"beam\":%s,\"release\":%s,\"ack\":%s,\"maint\":%s,"
-           "\"di\":[%d,%d,%d,%d,%d,%d,%d,%d]}",
-           diStable[DI_TRUCK]   ? "true" : "false",
-           diStable[DI_BEAM]    ? "true" : "false",
-           diStable[DI_RELEASE] ? "true" : "false",
-           diStable[DI_ACK]     ? "true" : "false",
-           diStable[DI_MAINT]   ? "true" : "false",
-           diStable[0], diStable[1], diStable[2], diStable[3],
-           diStable[4], diStable[5], diStable[6], diStable[7]);
-  mqtt.publish((BASE + "/inputs").c_str(), buf, true);
-}
-
 bool readActive(uint8_t pin) {
   bool level = digitalRead(pin);
   return INPUT_ACTIVE_LOW ? (level == LOW) : (level == HIGH);
 }
 
 void readInputs(uint32_t now) {
-  bool changed = false;
   for (int i = 0; i < 8; i++) {
     bool a = readActive(DI_PINS[i]);
     if (a != diRaw[i]) {
@@ -265,97 +165,147 @@ void readInputs(uint32_t now) {
       diChangeMs[i] = now;
     } else if (a != diStable[i] && now - diChangeMs[i] >= DEBOUNCE_MS) {
       diStable[i] = a;
-      changed = true;
       Serial.printf("DI%d -> %d\n", i + 1, a);
+      if (i == DI_TRUCK) truckEdgeMs = now;
+      if (i == DI_BEAM && !a) beamOffMs = now;
+      if (i == DI_BEAM && a) beamSeen = true;
+      if (i == DI_ACK && a) alarmSilenced = true;
     }
   }
-  if (changed) publishInputs();
 }
 
-// ================= MQTT =================
-bool parseMode(const String& s, Mode& m, bool allowBeep) {
-  if      (s == "off")   m = M_OFF;
-  else if (s == "on")    m = M_ON;
-  else if (s == "blink" && !allowBeep) m = M_BLINK;
-  else if (s == "beep"  && allowBeep)  m = M_BEEP;
-  else if (s == "chirp" && allowBeep)  m = M_CHIRP;
-  else return false;
-  return true;
+// ================= Door logic =================
+void setState(State s, uint32_t now) {
+  if (s == state) return;
+  Serial.printf("State %s -> %s\n", stateName(state), stateName(s));
+  if (s == S_DOCKED && state == S_EMPTY) {
+    truckCount++;
+    if (CHIRP_ON_TRUCK) chirpUntilMs = now + CHIRP_MS;
+  }
+  if (s == S_LOADING && state != S_LOADING) loadCount++;
+  if (s == S_BEAM_ALARM) { alarmCount++; alarmStartMs = now; alarmSilenced = false; }
+  state = s;
+  stateSinceMs = now;
 }
 
-void onMessage(char* topic, byte* payload, unsigned int len) {
-  String t(topic), msg;
-  for (unsigned int i = 0; i < len; i++) msg += (char)payload[i];
-  msg.trim();
-  msg.toLowerCase();
+void runLogic(uint32_t now) {
+  // Truck filter: on after TRUCK_ON_MS steady, off after TRUCK_OFF_MS steady
+  bool raw = diStable[DI_TRUCK];
+  uint32_t held = now - truckEdgeMs;
+  if (raw && !truck && held >= TRUCK_ON_MS)  truck = true;
+  if (!raw && truck && held >= TRUCK_OFF_MS) truck = false;
 
-  if (t == BASE + "/light/set") {
-    bool blink = msg.endsWith("_blink");
-    String c = blink ? msg.substring(0, msg.length() - 6) : msg;
-    Light l;
-    if      (c == "red")                     l = L_RED;
-    else if (c == "yellow" || c == "amber")  l = L_YELLOW;
-    else if (c == "green")                   l = L_GREEN;
-    else if (c == "off" && !blink)           l = L_OFF;
-    else { Serial.printf("Unknown light cmd: %s\n", msg.c_str()); return; }
-    failsafe = false;
-    failsafeReason = "none";
-    lastCmdMs = millis();
-    setLight(l, blink);
+  bool beam = diStable[DI_BEAM];
+  bool beamHeld = beam || (beamSeen && now - beamOffMs < GREEN_HOLD_MS);
+
+  State s;
+  if (diStable[DI_MAINT])     s = S_MAINT;
+  else if (now < TRUCK_ON_MS) s = S_BOOT;          // red while sensors settle
+  else if (!truck)            s = (beam && ALARM_BEAM_NO_TRUCK) ? S_BEAM_ALARM : S_EMPTY;
+  else if (beamHeld)          s = S_LOADING;
+  else                        s = S_DOCKED;
+  setState(s, now);
+
+  switch (state) {
+    case S_MAINT:   light = L_YELLOW; lightBlink = true;  break;
+    case S_DOCKED:  light = L_YELLOW; lightBlink = false; break;
+    case S_LOADING: light = L_GREEN;  lightBlink = false; break;
+    default:        light = L_RED;    lightBlink = false; break;   // boot, empty, alarm
   }
-  else if (t == BASE + "/buzzer/set") {
-    Mode m;
-    if (!parseMode(msg, m, true)) { Serial.printf("Unknown buzzer cmd: %s\n", msg.c_str()); return; }
-    if (failsafe && m != M_OFF) return;   // no buzzer without the server
-    setBuzzer(m);
-  }
-  else if (t == BASE + "/pilot/set") {
-    Mode m;
-    if (!parseMode(msg, m, false)) { Serial.printf("Unknown pilot cmd: %s\n", msg.c_str()); return; }
-    if (failsafe && m != M_OFF) return;
-    setPilot(m);
-  }
-  else if (strlen(SERVER_STATUS_TOPIC) && t == SERVER_STATUS_TOPIC) {
-    if (msg == "offline" && !failsafe) enterFailsafe("server");
+
+  bool alarm = state == S_BEAM_ALARM && !alarmSilenced &&
+               now - alarmStartMs < BUZZER_MAX_MS &&
+               ((now - alarmStartMs) / BEEP_MS) % 2 == 0;
+  bool chirp = (int32_t)(chirpUntilMs - now) > 0 && state != S_MAINT;
+  buzzerOn = alarm || chirp;
+}
+
+// Interlock: the three lamp bits are only ever set here, one at a time.
+void updateOutputs(uint32_t now) {
+  bool lampOn = !lightBlink || (now / BLINK_MS) % 2 == 0;
+  setBit(RELAY_RED,    lampOn && light == L_RED);
+  setBit(RELAY_AMBER,  lampOn && light == L_YELLOW);
+  setBit(RELAY_GREEN,  lampOn && light == L_GREEN);
+  setBit(RELAY_BUZZER, buzzerOn);
+
+  bool refresh = now - lastRefreshMs >= RELAY_REFRESH_MS;
+  if (refresh) lastRefreshMs = now;
+  writeRelays(refresh);
+}
+
+// On-board LED: red = no Ethernet, green = Ethernet up,
+// amber = relay expander not answering.
+void updateStatusLed() {
+  static uint8_t last = 0xFF;
+  uint8_t s = !relayOk ? 2 : netUp ? 1 : 0;
+  if (s == last) return;
+  last = s;
+  switch (s) {
+    case 0: rgbLedWrite(STATUS_LED_PIN, 24, 0, 0); break;
+    case 1: rgbLedWrite(STATUS_LED_PIN, 0, 24, 0); break;
+    case 2: rgbLedWrite(STATUS_LED_PIN, 24, 10, 0); break;
   }
 }
 
-void publishInfo() {
-  if (!mqtt.connected()) return;
-  char buf[256];
+// ================= Status page =================
+String statusJson() {
+  uint32_t now = millis();
+  char buf[640];
   snprintf(buf, sizeof(buf),
-           "{\"fw\":\"%s\",\"mac\":\"%s\",\"ip\":\"%s\",\"uptime_s\":%lu,"
-           "\"failsafe\":%s,\"failsafe_reason\":\"%s\",\"light\":\"%s\","
-           "\"relay_ok\":%s,\"relays\":%u}",
-           FW_VERSION, ETH.macAddress().c_str(), ETH.localIP().toString().c_str(),
-           (unsigned long)(millis() / 1000), failsafe ? "true" : "false",
-           failsafe ? failsafeReason : "none", lightState().c_str(),
-           relayOk ? "true" : "false", relayMask);
-  mqtt.publish((BASE + "/info").c_str(), buf);
+    "{\"door\":\"%s\",\"fw\":\"%s\",\"mac\":\"%s\",\"ip\":\"%s\",\"uptime_s\":%lu,"
+    "\"state\":\"%s\",\"state_s\":%lu,\"light\":\"%s\",\"blink\":%s,\"buzzer\":%s,"
+    "\"truck\":%s,\"beam\":%s,\"button\":%s,\"ack\":%s,\"maint\":%s,"
+    "\"di\":[%d,%d,%d,%d,%d,%d,%d,%d],"
+    "\"relays\":[%d,%d,%d,%d,%d,%d,%d,%d],\"relay_ok\":%s,"
+    "\"trucks\":%lu,\"loads\":%lu,\"alarms\":%lu}",
+    DOOR_ID, FW_VERSION, ETH.macAddress().c_str(), ETH.localIP().toString().c_str(),
+    (unsigned long)(now / 1000), stateName(state), (unsigned long)((now - stateSinceMs) / 1000),
+    lightName(light), lightBlink ? "true" : "false", buzzerOn ? "true" : "false",
+    truck ? "true" : "false", diStable[DI_BEAM] ? "true" : "false",
+    diStable[DI_BUTTON] ? "true" : "false", diStable[DI_ACK] ? "true" : "false",
+    diStable[DI_MAINT] ? "true" : "false",
+    diStable[0], diStable[1], diStable[2], diStable[3],
+    diStable[4], diStable[5], diStable[6], diStable[7],
+    relayMask & 1, (relayMask >> 1) & 1, (relayMask >> 2) & 1, (relayMask >> 3) & 1,
+    (relayMask >> 4) & 1, (relayMask >> 5) & 1, (relayMask >> 6) & 1, (relayMask >> 7) & 1,
+    relayOk ? "true" : "false",
+    (unsigned long)truckCount, (unsigned long)loadCount, (unsigned long)alarmCount);
+  return String(buf);
 }
 
-void mqttConnect() {
-  String clientId = String("rfidbox-") + DOOR_ID;
-  String willTopic = BASE + "/status";
-  Serial.print("MQTT connecting... ");
-  bool ok = mqtt.connect(clientId.c_str(),
-                         strlen(MQTT_USER) ? MQTT_USER : nullptr,
-                         strlen(MQTT_PASS) ? MQTT_PASS : nullptr,
-                         willTopic.c_str(), 1, true, "offline");
-  if (!ok) { Serial.printf("failed rc=%d\n", mqtt.state()); return; }
+void handleStatus() {
+  http.sendHeader("Access-Control-Allow-Origin", "*");
+  http.sendHeader("Cache-Control", "no-store");
+  http.send(200, "application/json", statusJson());
+}
 
-  Serial.println("ok");
-  mqtt.subscribe((BASE + "/light/set").c_str(), 1);
-  mqtt.subscribe((BASE + "/buzzer/set").c_str(), 1);
-  mqtt.subscribe((BASE + "/pilot/set").c_str(), 1);
-  if (strlen(SERVER_STATUS_TOPIC)) mqtt.subscribe(SERVER_STATUS_TOPIC, 1);
-  mqtt.publish(willTopic.c_str(), "online", true);
-  publishInputs();
-  publishLight();
-  publishBuzzer();
-  publishPilot();
-  publishInfo();
-  lastHeartbeatMs = millis();
+void handleRoot() {
+  const char* col = light == L_GREEN ? "#1a9e3a" : light == L_YELLOW ? "#e0a000" : "#c62828";
+  char buf[1400];
+  snprintf(buf, sizeof(buf),
+    "<!doctype html><html><head><meta charset=utf-8>"
+    "<meta name=viewport content='width=device-width,initial-scale=1'>"
+    "<meta http-equiv=refresh content=2><title>%s</title>"
+    "<style>body{font-family:sans-serif;margin:16px;background:#f4f5f7;color:#222}"
+    ".l{width:120px;height:120px;border-radius:50%%;background:%s;margin:12px 0%s}"
+    "td{padding:3px 10px 3px 0}</style></head><body>"
+    "<h2>%s</h2><div class=l></div><b>%s</b> - %s for %lus"
+    "<table><tr><td>Truck</td><td>%s</td></tr><tr><td>Beam</td><td>%s</td></tr>"
+    "<tr><td>Maint key</td><td>%s</td></tr><tr><td>Buzzer</td><td>%s</td></tr>"
+    "<tr><td>Relay board</td><td>%s</td></tr>"
+    "<tr><td>Trucks / loads / alarms</td><td>%lu / %lu / %lu</td></tr>"
+    "<tr><td>Firmware</td><td>%s</td></tr><tr><td>MAC</td><td>%s</td></tr>"
+    "<tr><td>Uptime</td><td>%lus</td></tr></table>"
+    "<p><a href=/status>JSON</a></p></body></html>",
+    DOOR_ID, col, lightBlink ? ";opacity:.6" : "", DOOR_ID,
+    lightName(light), stateName(state), (unsigned long)((millis() - stateSinceMs) / 1000),
+    truck ? "yes" : "no", diStable[DI_BEAM] ? "broken" : "clear",
+    diStable[DI_MAINT] ? "ON" : "off", buzzerOn ? "on" : "off",
+    relayOk ? "ok" : "NOT RESPONDING",
+    (unsigned long)truckCount, (unsigned long)loadCount, (unsigned long)alarmCount,
+    FW_VERSION, ETH.macAddress().c_str(), (unsigned long)(millis() / 1000));
+  http.sendHeader("Cache-Control", "no-store");
+  http.send(200, "text/html", buf);
 }
 
 void onNetEvent(arduino_event_id_t event) {
@@ -371,21 +321,21 @@ void onNetEvent(arduino_event_id_t event) {
 void setup() {
   Serial.begin(115200);
   delay(200);
-  Serial.printf("\nRFID panel box %s fw %s\n", DOOR_ID, FW_VERSION);
+  Serial.printf("\nRFID panel box %s fw %s (stand-alone)\n", DOOR_ID, FW_VERSION);
 
-  // Relays first, all off, so nothing lights at power-up
+  // Relays first: red only, so the door is safe from power-up
   Wire.begin(I2C_SDA, I2C_SCL);
-  relayMask = 0;
+  relayMask = 1 << RELAY_RED;
   writeRelays(true);
 
+  uint32_t now = millis();
   for (int i = 0; i < 8; i++) {
     pinMode(DI_PINS[i], INPUT_PULLUP);
     diRaw[i] = diStable[i] = readActive(DI_PINS[i]);
-    diChangeMs[i] = 0;
+    diChangeMs[i] = now;
   }
-
-  enterFailsafe("boot");     // start in the safe state until the server speaks
-  updateOutputs(millis());
+  truckEdgeMs = now;
+  stateSinceMs = now;
 
   Network.onEvent(onNetEvent);
   ETH.begin(ETH_PHY_W5500, 1, ETH_CS, ETH_INT, ETH_RST, SPI2_HOST,
@@ -395,11 +345,10 @@ void setup() {
                IPAddress(SUBNET_MASK), IPAddress(DNS_IP));
   }
 
-  mqtt.setServer(MQTT_HOST, MQTT_PORT);
-  mqtt.setCallback(onMessage);
-  mqtt.setBufferSize(512);
-  mqtt.setSocketTimeout(2);
-  mqtt.setKeepAlive(15);
+  http.on("/", handleRoot);
+  http.on("/status", handleStatus);
+  http.onNotFound([]() { http.send(404, "text/plain", "not found"); });
+  http.begin();
 
   // Reboot if the loop ever hangs
   esp_task_wdt_config_t wdt = {
@@ -409,36 +358,16 @@ void setup() {
   };
   esp_task_wdt_reconfigure(&wdt);
   esp_task_wdt_add(NULL);
-
-  lastLinkMs = millis();
 }
 
 void loop() {
   esp_task_wdt_reset();
   uint32_t now = millis();
   readInputs(now);
-
-  bool netUp = ETH.linkUp() && ETH.localIP() != IPAddress(0, 0, 0, 0);
-
-  if (mqtt.connected()) {
-    mqtt.loop();
-    lastLinkMs = now;
-    if (now - lastHeartbeatMs >= HEARTBEAT_MS) {
-      lastHeartbeatMs = now;
-      publishInfo();
-    }
-#if LIGHT_CMD_TIMEOUT_MS > 0
-    if (!failsafe && now - lastCmdMs >= LIGHT_CMD_TIMEOUT_MS) enterFailsafe("timeout");
-#endif
-  } else {
-    if (netUp && now - lastReconnectMs >= RECONNECT_MS) {
-      lastReconnectMs = now;
-      mqttConnect();
-      now = millis();
-    }
-    if (!failsafe && now - lastLinkMs >= FAILSAFE_MS) enterFailsafe("broker");
-  }
-
+  runLogic(now);
   updateOutputs(now);
-  updateStatusLed(netUp);
+
+  netUp = ETH.linkUp() && ETH.localIP() != IPAddress(0, 0, 0, 0);
+  http.handleClient();
+  updateStatusLed();
 }

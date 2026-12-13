@@ -37,7 +37,7 @@ fused F2-F4, TB2 lamp marshalling, own gland G6 for HL2, CS1 operator station on
 Open items (new)
 - DI wiring polarity on the real board (W3 "Option B" if dry contacts to DGND don't switch).
 - Stack-light common polarity and lead colors (W2 notes).
-- C# service: add LWT `dock/server/status`, buzzer/pilot handling, maint/release/ack logic (MQTT_CONTRACT.md).
+- (Superseded Dec 2026) C# service / MQTT items - see below.
 - Price CS1 parts, TB0/TB2 terminals, fuses, G6/G7 glands.
 
 Reader GPI1 trigger (added same day, from the M-808EK sheet)
@@ -48,3 +48,10 @@ Reader GPI1 trigger (added same day, from the M-808EK sheet)
   LEDs in series across 12 V and either input can false-trigger.
 - To verify: GPI input voltage range (sheet doesn't say; 12 V is common, meter ≤ 20 mA), reader trigger
   mode settings, and that K1 DI2 still reads through D1's 0.7 V drop.
+
+Stand-alone firmware 2.0.0 (Dec 2026)
+- Owner scoped this part to the Waveshare, stack lights and sensors only. No reader, MERP or RFID service link.
+- Box runs the logic: red no truck, amber docked, green truck + beam, amber blink in maint. MQTT removed.
+- Inventory app gets a read-only view: poll `http://<box-ip>/status` (docs/STATUS_API.md).
+- Reader GPI1 wiring kept (it's just wires, no communication) - remove if not wanted.
+- S1 LOAD COMPLETE and its lamp have no job in stand-alone mode; S2 ACK silences the beam alarm, S3 MAINT kept.

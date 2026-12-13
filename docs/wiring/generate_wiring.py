@@ -829,9 +829,9 @@ def sheet_w4():
              ["A5-A8", "X1-X4", "ANT 1-4", "LMR-195/240"]],
             [60, 120, 120, 140], title="Cable list (network / RF)")
     s.note_box(40, 830, 470, "Addressing (fill in per door)", [
-        "K1  doorXX  IP ____________  MAC (from /info) ____________",
+        "K1  doorXX  IP ____________  MAC (from /status) __________",
         "U1  reader  IP ____________  port ______",
-        "Broker 192.168.1.50:1883 (config.h MQTT_HOST)",
+        "K1 status page: http://<K1 IP>/  (read-only)",
     ], size=9.5, gap=16)
     s.note_box(1410, 640, 260, "GPI1 trigger", [
         "Pin 12 GPI1+ = +12 V always.",
