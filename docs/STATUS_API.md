@@ -1,4 +1,4 @@
-# Status + settings API - panel box (fw 2.2.0)
+# Status + settings API - panel box (fw 2.3.0)
 
 The box runs its own lights. Over the network you can look at it and change a few settings.
 Nothing here can turn on a light or the reader.
@@ -17,12 +17,13 @@ Find `<box-ip>` in the router's DHCP list (MAC starts with an Espressif prefix),
 ## /status JSON
 ```json
 {
-  "door": "door04", "fw": "2.2.0", "mac": "F4:12:FA:00:00:00", "ip": "192.168.1.104", "uptime_s": 5321,
+  "door": "door04", "fw": "2.3.0", "mac": "F4:12:FA:00:00:00", "ip": "192.168.1.104", "uptime_s": 5321,
   "state": "loading", "state_s": 42, "light": "green", "blink": false, "buzzer": false, "reader": true,
   "truck": true, "beam": true, "button": false, "ack": false, "maint": false,
   "di": [1,1,0,0,0,0,0,0], "relays": [0,0,1,0,0,1,0,0], "relay_ok": true,
   "trucks": 7, "loads": 19, "alarms": 0, "cfg_rev": 3, "epoch": 1797163200,
-  "load_id": 142, "load_passes": 12, "load_pallets_est": 6, "last_load_id": 141
+  "load_id": 142, "load_passes": 12, "load_pallets_est": 6, "last_load_id": 141,
+  "temp_f": 38.5
 }
 ```
 
@@ -39,6 +40,7 @@ Find `<box-ip>` in the router's DHCP list (MAC starts with an Espressif prefix),
 | `cfg_rev` | Settings revision; goes up on every saved change (0 = factory defaults) |
 | `epoch` | Box clock, UTC seconds (NTP). 0 = clock not set - use your own clock |
 | `load_id` / `load_passes` / `load_pallets_est` | The truck docked now (0 = none) |
+| `temp_f` | Door / trailer temperature, deg F. `null` = no sensor or not answering |
 | `last_load_id` | Newest finished load - if it's higher than what you have, fetch `/loads` |
 
 ## /loads - one record per truck (for trips vs RFID reads)
@@ -53,7 +55,8 @@ lost on reboot, so poll at least every few minutes), plus the open one:
 {"door":"door04","uptime_s":86400,"epoch":1797163200,"passes_per_pallet":2,
  "loads":[{"id":142,"open":false,"start_up_s":80000,"end_up_s":82410,
    "start_epoch":1797156800,"end_epoch":1797159210,"dwell_s":2410,"wait_s":180,
-   "green_s":1325,"greens":36,"passes":36,"pallets_est":18,"alarms":0}],
+   "green_s":1325,"greens":36,"passes":36,"pallets_est":18,"alarms":0,
+   "temp_min_f":36.1,"temp_max_f":41.9,"temp_avg_f":38.4,"temp_samples":241}],
  "current":null}
 ```
 
@@ -65,6 +68,7 @@ lost on reboot, so poll at least every few minutes), plus the open one:
 | `wait_s` | Docked to first green (waiting for a forklift); -1 = never went green |
 | `green_s` / `greens` | Total green time / number of green periods (reader on) |
 | `passes` / `pallets_est` | Forklift passes / estimated pallets |
+| `temp_min_f` / `temp_max_f` / `temp_avg_f` | Temperature while the truck was docked (read every 10 s); `null` if no sensor |
 
 **Trips vs RFID reads (GielowONE):** take the RFID service's moves for this door's reader between
 `start_epoch` and `end_epoch` (or during green), count pallets, and compare with `pallets_est`.
@@ -150,3 +154,10 @@ Security
 Suggested GielowONE screen: one row per door (from `/status`), an Edit button that opens the ten settings
 (from `/config`), Save → server POSTs to that box → show the returned `rev`. A box that was replaced
 comes up on the `config.h` defaults (`rev` 0): the server can re-send its saved settings when it sees that.
+
+## Temperature sensor (optional, fw 2.3.0)
+A Modbus RTU sensor shares the RS485 pair with the relay board (A to A, B to B, 12 V power).
+The POE board reads it every 10 s in the gap between relay frames. Defaults in `config.h`
+match the common XY-MD02 / SHT20 type: 9600 8N1, address 1, function 4, register 1, temp as
+signed tenths of deg C (the box converts to deg F). A cable-probe Modbus sensor works too if
+its address/function/register are set in `config.h`. Leave the sensor's address off 36.

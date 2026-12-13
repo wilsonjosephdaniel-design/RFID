@@ -50,7 +50,7 @@
 #include <time.h>
 #include "config.h"
 
-#define FW_VERSION "2.2.0"
+#define FW_VERSION "2.3.0"
 
 // ================= Board pins =================
 // Waveshare ESP32-S3-ETH-8DI-8RO wiki pin map. ETH_RST 39 still to confirm.
@@ -146,6 +146,8 @@ struct Load {
   uint32_t greens;              // number of green periods
   uint32_t passes;
   uint32_t alarms;
+  int32_t tMin, tMax, tSum;     // temp, tenths of deg F
+  uint32_t tN;                  // temp samples (0 = none)
 };
 const int LOG_N = 32;
 Load loadLog[LOG_N];
@@ -157,6 +159,15 @@ uint32_t greenStartMs = 0;
 uint32_t passStartMs = 0, lastClearMs = 0;
 bool inPass = false, passCounted = false;
 bool timeOk = false;
+
+// ---- Temperature (Modbus RTU sensor on the same RS485 pair) ----
+int16_t tempF10 = 0;            // last reading, tenths of deg F
+bool tempOk = false;
+uint8_t tempFails = 0;
+bool mbWaiting = false;
+uint32_t mbSentMs = 0, mbLastPollMs = 0;
+uint8_t mbBuf[16];
+uint8_t mbLen = 0;
 uint32_t lastRefreshMs = 0;
 bool netUp = false;
 
@@ -194,6 +205,7 @@ uint8_t xorSum(const String& body) {
 }
 
 void rs485Send(uint32_t now) {
+  if (mbWaiting) return;                       // sensor is answering; max 150 ms
   if (relayMask == sentMask && now - lastSendMs < RS485_SEND_MS) return;
   String body = "RPB," + String(relayMask, HEX) + "," + String(++txSeq);
   char tail[6];
@@ -203,9 +215,65 @@ void rs485Send(uint32_t now) {
   lastSendMs = now;
 }
 
+uint16_t crc16(const uint8_t* d, int n) {
+  uint16_t c = 0xFFFF;
+  for (int i = 0; i < n; i++) {
+    c ^= d[i];
+    for (int b = 0; b < 8; b++) c = (c & 1) ? (c >> 1) ^ 0xA001 : c >> 1;
+  }
+  return c;
+}
+
+void tempSample(int16_t f10) {
+  tempF10 = f10;
+  tempOk = true;
+  tempFails = 0;
+  if (curOpen) {
+    if (!cur.tN || f10 < cur.tMin) cur.tMin = f10;
+    if (!cur.tN || f10 > cur.tMax) cur.tMax = f10;
+    cur.tSum += f10;
+    cur.tN++;
+  }
+}
+
+void tempFail() {
+  if (++tempFails >= 3 && tempOk) { tempOk = false; Serial.println("Temp sensor not answering"); }
+}
+
+// Poll in the quiet gap after a relay frame + ACK.
+void tempPoll(uint32_t now) {
+  if (!TEMP_SENSOR) return;
+  if (mbWaiting) {
+    // Find a valid reply anywhere in the buffer (skips an echo of our request)
+    for (int o = 0; o + 7 <= mbLen; o++) {
+      const uint8_t* f = mbBuf + o;
+      if (f[0] == TEMP_ADDR && f[1] == TEMP_FUNC && f[2] == 2 &&
+          crc16(f, 5) == (uint16_t)(f[5] | (f[6] << 8))) {
+        int16_t raw = (int16_t)((f[3] << 8) | f[4]);              // signed, tenths of deg C
+        tempSample((int16_t)(raw * 9 / 5 + 320));
+        mbWaiting = false;
+        return;
+      }
+    }
+    if (now - mbSentMs > 150) { mbWaiting = false; tempFail(); }
+    return;
+  }
+  if (now - mbLastPollMs < TEMP_POLL_MS) return;
+  if (now - lastSendMs < 60 || now - lastSendMs > 150) return;  // ACK done, next frame not due
+  uint8_t q[8] = {TEMP_ADDR, TEMP_FUNC, (uint8_t)(TEMP_REG >> 8), (uint8_t)TEMP_REG, 0, 1, 0, 0};
+  uint16_t c = crc16(q, 6);
+  q[6] = c & 0xFF; q[7] = c >> 8;
+  while (Serial1.available()) Serial1.read();
+  Serial1.write(q, 8);
+  mbLen = 0;
+  mbWaiting = true;
+  mbSentMs = mbLastPollMs = now;
+}
+
 void rs485Read(uint32_t now) {
   while (Serial1.available()) {
     char c = Serial1.read();
+    if (mbWaiting) { if (mbLen < sizeof(mbBuf)) mbBuf[mbLen++] = (uint8_t)c; continue; }
     if (c == '$') { rxLine = ""; continue; }
     if (c == '\r') continue;
     if (c != '\n') { if (rxLine.length() < 40) rxLine += c; continue; }
@@ -288,6 +356,14 @@ uint32_t epochAt(uint32_t ms) {
   return (uint32_t)time(nullptr) - (millis() - ms) / 1000;
 }
 
+// tenths -> "38.5" (or null)
+String f10s(bool ok, int32_t v) {
+  if (!ok) return "null";
+  char b[16];
+  snprintf(b, sizeof(b), "%s%ld.%ld", v < 0 ? "-" : "", labs(v) / 10, labs(v) % 10);
+  return String(b);
+}
+
 void appendLoadJson(String& out, const Load& l, uint32_t now) {
   uint32_t green = l.greenMs + ((&l == &cur && state == S_LOADING) ? now - greenStartMs : 0);
   uint32_t end = l.endMs ? l.endMs : now;
@@ -295,7 +371,7 @@ void appendLoadJson(String& out, const Load& l, uint32_t now) {
   snprintf(b, sizeof(b),
     "{\"id\":%lu,\"open\":%s,\"start_up_s\":%lu,\"end_up_s\":%lu,\"start_epoch\":%lu,\"end_epoch\":%lu,"
     "\"dwell_s\":%lu,\"wait_s\":%ld,\"green_s\":%lu,\"greens\":%lu,"
-    "\"passes\":%lu,\"pallets_est\":%lu,\"alarms\":%lu}",
+    "\"passes\":%lu,\"pallets_est\":%lu,\"alarms\":%lu,",
     (unsigned long)l.id, l.endMs ? "false" : "true",
     (unsigned long)(l.startMs / 1000), (unsigned long)(l.endMs / 1000),
     (unsigned long)epochAt(l.startMs), (unsigned long)epochAt(l.endMs),
@@ -304,6 +380,9 @@ void appendLoadJson(String& out, const Load& l, uint32_t now) {
     (unsigned long)(green / 1000), (unsigned long)l.greens,
     (unsigned long)l.passes, (unsigned long)(l.passes / cfg.passesPerPallet), (unsigned long)l.alarms);
   out += b;
+  out += "\"temp_min_f\":" + f10s(l.tN, l.tMin) + ",\"temp_max_f\":" + f10s(l.tN, l.tMax) +
+         ",\"temp_avg_f\":" + f10s(l.tN, l.tN ? l.tSum / (int32_t)l.tN : 0) +
+         ",\"temp_samples\":" + String(l.tN) + "}";
 }
 
 bool readActive(uint8_t pin) {
@@ -416,7 +495,7 @@ void updateStatusLed() {
 // ================= Status page =================
 String statusJson() {
   uint32_t now = millis();
-  char buf[640];
+  char buf[760];
   snprintf(buf, sizeof(buf),
     "{\"door\":\"%s\",\"fw\":\"%s\",\"mac\":\"%s\",\"ip\":\"%s\",\"uptime_s\":%lu,"
     "\"state\":\"%s\",\"state_s\":%lu,\"light\":\"%s\",\"blink\":%s,\"buzzer\":%s,\"reader\":%s,"
@@ -424,7 +503,8 @@ String statusJson() {
     "\"di\":[%d,%d,%d,%d,%d,%d,%d,%d],"
     "\"relays\":[%d,%d,%d,%d,%d,%d,%d,%d],\"relay_ok\":%s,\"relay6_link\":%s,"
     "\"trucks\":%lu,\"loads\":%lu,\"alarms\":%lu,\"cfg_rev\":%lu,\"epoch\":%lu,"
-    "\"load_id\":%lu,\"load_passes\":%lu,\"load_pallets_est\":%lu,\"last_load_id\":%lu}",
+    "\"load_id\":%lu,\"load_passes\":%lu,\"load_pallets_est\":%lu,\"last_load_id\":%lu,"
+    "\"temp_f\":%s}",
     cfg.door, FW_VERSION, ETH.macAddress().c_str(), ETH.localIP().toString().c_str(),
     (unsigned long)(now / 1000), stateName(state), (unsigned long)((now - stateSinceMs) / 1000),
     lightName(light), lightBlink ? "true" : "false", buzzerOn ? "true" : "false",
@@ -441,7 +521,8 @@ String statusJson() {
     (unsigned long)cfgRev, (unsigned long)epochAt(now),
     (unsigned long)(curOpen ? cur.id : 0), (unsigned long)(curOpen ? cur.passes : 0),
     (unsigned long)(curOpen ? cur.passes / cfg.passesPerPallet : 0),
-    (unsigned long)(logCount ? loadLog[logCount - 1].id : 0));
+    (unsigned long)(logCount ? loadLog[logCount - 1].id : 0),
+    f10s(tempOk, tempF10).c_str());
   return String(buf);
 }
 
@@ -482,7 +563,10 @@ void handleRoot() {
   if (curOpen) snprintf(loadLine, sizeof(loadLine), "load #%lu - %lu passes (~%lu pallets), docked %lus",
     (unsigned long)cur.id, (unsigned long)cur.passes, (unsigned long)(cur.passes / cfg.passesPerPallet),
     (unsigned long)((millis() - cur.startMs) / 1000));
-  char buf[1800];
+  char tempLine[40] = "no sensor";
+  if (TEMP_SENSOR && tempOk) snprintf(tempLine, sizeof(tempLine), "%s &deg;F", f10s(true, tempF10).c_str());
+  else if (TEMP_SENSOR) strlcpy(tempLine, "sensor not answering", sizeof(tempLine));
+  char buf[1900];
   snprintf(buf, sizeof(buf),
     "<!doctype html><html><head><meta charset=utf-8>"
     "<meta name=viewport content='width=device-width,initial-scale=1'>"
@@ -495,7 +579,7 @@ void handleRoot() {
     "<tr><td>Reader trigger</td><td>%s</td></tr><tr><td>Maint key</td><td>%s</td></tr><tr><td>Buzzer</td><td>%s</td></tr>"
     "<tr><td>On-board outputs</td><td>%s</td></tr><tr><td>Relay-6CH (RS485)</td><td>%s</td></tr>"
     "<tr><td>Trucks / loads / alarms</td><td>%lu / %lu / %lu</td></tr>"
-    "<tr><td>This truck</td><td>%s</td></tr>"
+    "<tr><td>This truck</td><td>%s</td></tr><tr><td>Temperature</td><td>%s</td></tr>"
     "<tr><td>Firmware</td><td>%s</td></tr><tr><td>MAC</td><td>%s</td></tr>"
     "<tr><td>Uptime</td><td>%lus</td></tr></table>"
     "<p><a href=/status>JSON</a> &middot; <a href=/loads>Loads</a></p></body></html>",
@@ -506,7 +590,7 @@ void handleRoot() {
     diStable[DI_MAINT] ? "ON" : "off", buzzerOn ? "on" : "off",
     relayOk ? "ok" : "NOT RESPONDING", relayLink() ? "answering" : "no reply",
     (unsigned long)truckCount, (unsigned long)loadCount, (unsigned long)alarmCount,
-    loadLine, FW_VERSION, ETH.macAddress().c_str(), (unsigned long)(millis() / 1000));
+    loadLine, tempLine, FW_VERSION, ETH.macAddress().c_str(), (unsigned long)(millis() / 1000));
   http.sendHeader("Cache-Control", "no-store");
   http.send(200, "text/html", buf);
 }
@@ -733,6 +817,7 @@ void loop() {
   updateOutputs(now);
   rs485Send(now);
   rs485Read(now);
+  tempPoll(now);
 
   netUp = ETH.linkUp() && ETH.localIP() != IPAddress(0, 0, 0, 0);
   static bool ntpStarted = false;

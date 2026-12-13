@@ -2,7 +2,7 @@
 
 | File | Board | Flash at |
 |---|---|---|
-| `POE_8DI8DO_panel_box_v2.2.0_FLASH_AT_0x0.bin` | ESP32-S3-POE-ETH-8DI-8DO (or -8DI-8RO) - the brain | `0x0` |
+| `POE_8DI8DO_panel_box_v2.3.0_FLASH_AT_0x0.bin` | ESP32-S3-POE-ETH-8DI-8DO (or -8DI-8RO) - the brain | `0x0` |
 | `RELAY_6CH_slave_v1.0.0_FLASH_AT_0x0.bin` | ESP32-S3-Relay-6CH - drives the lights over RS485 | `0x0` |
 
 Flash from Edge or Chrome: https://espressif.github.io/esptool-js/

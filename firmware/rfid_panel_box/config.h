@@ -32,6 +32,15 @@
 #define TRIP_GAP_MS        1000    // breaks closer than this = same pass
 #define PASSES_PER_PALLET  2       // one beam: in loaded + out empty = 2
 
+// Temperature: Modbus RTU sensor on the relay-board RS485 pair (A/B).
+// Sensor must be 9600 8N1, reply temp as signed tenths of deg C.
+// XY-MD02 / SHT20 style: addr 1, func 4, reg 1.
+#define TEMP_SENSOR        true
+#define TEMP_ADDR          1
+#define TEMP_FUNC          4       // 4 = input register, 3 = holding register
+#define TEMP_REG           1
+#define TEMP_POLL_MS       10000   // read every 10 s
+
 // Clock for load times (UTC). "" = no clock, uptime only.
 #define NTP_SERVER         "pool.ntp.org"
 
