@@ -35,7 +35,7 @@
     - Exactly one lamp relay on at a time.
     - Red on boot until the truck sensor has been read steadily.
     - Cut truck-sensor wire reads "no truck" -> red.
-    - Buzzer never sounds longer than 30 s per event.
+    - Alarm beep stops by itself (alarm_max_ms, max 2 min).
 */
 
 #include <Arduino.h>
@@ -80,10 +80,6 @@ const uint8_t DI_PINS[8] = {4, 5, 6, 7, 8, 9, 10, 11};
 
 // ================= Timing =================
 const uint32_t DEBOUNCE_MS      = 50;
-const uint32_t BLINK_MS         = 500;    // lamp blink half-period
-const uint32_t BEEP_MS          = 250;    // alarm beep half-period
-const uint32_t CHIRP_MS         = 200;
-const uint32_t BUZZER_MAX_MS    = 30000;  // per event
 const uint32_t RELAY_REFRESH_MS = 1000;   // rewrite expander in case it reset
 const uint32_t WDT_TIMEOUT_S    = 20;
 const uint32_t BOOT_RED_MS      = 2000;   // red while sensors settle
@@ -97,6 +93,7 @@ struct Settings {
   bool chirp;            // chirp when a truck docks
   bool alarm;            // beep while beam broken at an empty door
   uint32_t truckOnMs, truckOffMs, greenHoldMs;
+  uint32_t chirpMs, beepMs, alarmMaxMs, blinkMs;   // buzzer + maint blink
 };
 Settings cfg;
 uint32_t cfgRev = 0;     // bumps on every saved change
@@ -200,7 +197,7 @@ void setState(State s, uint32_t now) {
   Serial.printf("State %s -> %s\n", stateName(state), stateName(s));
   if (s == S_DOCKED && state == S_EMPTY) {
     truckCount++;
-    if (cfg.chirp) chirpUntilMs = now + CHIRP_MS;
+    if (cfg.chirp) chirpUntilMs = now + cfg.chirpMs;
   }
   if (s == S_LOADING && state != S_LOADING) loadCount++;
   if (s == S_BEAM_ALARM) { alarmCount++; alarmStartMs = now; alarmSilenced = false; }
@@ -234,15 +231,15 @@ void runLogic(uint32_t now) {
   }
 
   bool alarm = state == S_BEAM_ALARM && !alarmSilenced &&
-               now - alarmStartMs < BUZZER_MAX_MS &&
-               ((now - alarmStartMs) / BEEP_MS) % 2 == 0;
+               now - alarmStartMs < cfg.alarmMaxMs &&
+               ((now - alarmStartMs) / cfg.beepMs) % 2 == 0;
   bool chirp = (int32_t)(chirpUntilMs - now) > 0 && state != S_MAINT;
   buzzerOn = alarm || chirp;
 }
 
 // Interlock: the three lamp bits are only ever set here, one at a time.
 void updateOutputs(uint32_t now) {
-  bool lampOn = !lightBlink || (now / BLINK_MS) % 2 == 0;
+  bool lampOn = !lightBlink || (now / cfg.blinkMs) % 2 == 0;
   setBit(RELAY_RED,    lampOn && light == L_RED);
   setBit(RELAY_AMBER,  lampOn && light == L_YELLOW);
   setBit(RELAY_GREEN,  lampOn && light == L_GREEN);
@@ -340,6 +337,10 @@ void defaultSettings() {
   cfg.truckOnMs = TRUCK_ON_MS;
   cfg.truckOffMs = TRUCK_OFF_MS;
   cfg.greenHoldMs = GREEN_HOLD_MS;
+  cfg.chirpMs = CHIRP_MS;
+  cfg.beepMs = BEEP_MS;
+  cfg.alarmMaxMs = ALARM_MAX_MS;
+  cfg.blinkMs = BLINK_MS;
 }
 
 void loadSettings() {
@@ -352,6 +353,10 @@ void loadSettings() {
     cfg.truckOnMs   = prefs.getUInt("t_on", cfg.truckOnMs);
     cfg.truckOffMs  = prefs.getUInt("t_off", cfg.truckOffMs);
     cfg.greenHoldMs = prefs.getUInt("g_hold", cfg.greenHoldMs);
+    cfg.chirpMs     = prefs.getUInt("chirp_ms", cfg.chirpMs);
+    cfg.beepMs      = prefs.getUInt("beep_ms", cfg.beepMs);
+    cfg.alarmMaxMs  = prefs.getUInt("alarm_max", cfg.alarmMaxMs);
+    cfg.blinkMs     = prefs.getUInt("blink_ms", cfg.blinkMs);
     cfgRev          = prefs.getUInt("rev", 0);
   }
   prefs.end();
@@ -365,18 +370,24 @@ void saveSettings() {
   prefs.putUInt("t_on", cfg.truckOnMs);
   prefs.putUInt("t_off", cfg.truckOffMs);
   prefs.putUInt("g_hold", cfg.greenHoldMs);
+  prefs.putUInt("chirp_ms", cfg.chirpMs);
+  prefs.putUInt("beep_ms", cfg.beepMs);
+  prefs.putUInt("alarm_max", cfg.alarmMaxMs);
+  prefs.putUInt("blink_ms", cfg.blinkMs);
   prefs.putUInt("rev", ++cfgRev);
   prefs.end();
 }
 
 String configJson() {
-  char buf[300];
+  char buf[420];
   snprintf(buf, sizeof(buf),
     "{\"door\":\"%s\",\"chirp_on_truck\":%s,\"alarm_beam_no_truck\":%s,"
     "\"truck_on_ms\":%lu,\"truck_off_ms\":%lu,\"green_hold_ms\":%lu,"
+    "\"chirp_ms\":%lu,\"beep_ms\":%lu,\"alarm_max_ms\":%lu,\"blink_ms\":%lu,"
     "\"rev\":%lu,\"writable\":%s}",
     cfg.door, cfg.chirp ? "true" : "false", cfg.alarm ? "true" : "false",
     (unsigned long)cfg.truckOnMs, (unsigned long)cfg.truckOffMs, (unsigned long)cfg.greenHoldMs,
+    (unsigned long)cfg.chirpMs, (unsigned long)cfg.beepMs, (unsigned long)cfg.alarmMaxMs, (unsigned long)cfg.blinkMs,
     (unsigned long)cfgRev, strlen(CONFIG_KEY) ? "true" : "false");
   return String(buf);
 }
@@ -414,7 +425,7 @@ void handleConfigGet() {
 }
 
 // POST form fields (any subset): door, chirp_on_truck, alarm_beam_no_truck,
-// truck_on_ms, truck_off_ms, green_hold_ms. All checked before any are applied.
+// truck_on_ms, truck_off_ms, green_hold_ms, chirp_ms, beep_ms, alarm_max_ms, blink_ms. All checked before any are applied.
 void handleConfigPost() {
   if (!authorized()) return;
   Settings n = cfg;
@@ -430,6 +441,10 @@ void handleConfigPost() {
   if (http.hasArg("truck_on_ms") && !parseMs(http.arg("truck_on_ms"), 500, 30000, n.truckOnMs)) err += "truck_on_ms(500-30000) ";
   if (http.hasArg("truck_off_ms") && !parseMs(http.arg("truck_off_ms"), 500, 60000, n.truckOffMs)) err += "truck_off_ms(500-60000) ";
   if (http.hasArg("green_hold_ms") && !parseMs(http.arg("green_hold_ms"), 0, 10000, n.greenHoldMs)) err += "green_hold_ms(0-10000) ";
+  if (http.hasArg("chirp_ms") && !parseMs(http.arg("chirp_ms"), 50, 2000, n.chirpMs)) err += "chirp_ms(50-2000) ";
+  if (http.hasArg("beep_ms") && !parseMs(http.arg("beep_ms"), 100, 2000, n.beepMs)) err += "beep_ms(100-2000) ";
+  if (http.hasArg("alarm_max_ms") && !parseMs(http.arg("alarm_max_ms"), 1000, 120000, n.alarmMaxMs)) err += "alarm_max_ms(1000-120000) ";
+  if (http.hasArg("blink_ms") && !parseMs(http.arg("blink_ms"), 200, 2000, n.blinkMs)) err += "blink_ms(200-2000) ";
   if (err.length()) { http.send(400, "text/plain", "bad value: " + err); return; }
   cfg = n;
   saveSettings();

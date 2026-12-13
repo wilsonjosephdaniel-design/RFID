@@ -22,6 +22,10 @@
 // ---- Buzzer ----
 #define CHIRP_ON_TRUCK       true   // short chirp when a trailer docks
 #define ALARM_BEAM_NO_TRUCK  true   // beep while beam is broken at an empty door
+#define CHIRP_MS       200    // chirp length
+#define BEEP_MS        250    // alarm beep: on this long, off this long
+#define ALARM_MAX_MS   30000  // alarm stops by itself after this
+#define BLINK_MS       500    // maint amber blink: on / off time
 
 // ---- Inputs ----
 // Opto inputs read LOW when the input is driven (NPN sinking / contact closed).

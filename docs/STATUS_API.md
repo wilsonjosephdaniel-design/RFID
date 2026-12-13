@@ -46,7 +46,7 @@ Find `<box-ip>` in the router's DHCP list (MAC starts with an Espressif prefix),
 | Truck + beam broken | green, held 2 s after the beam clears | on |
 | MAINT key on (DI5) | amber blinking | off |
 
-Buzzer: chirp when a truck docks; beep (max 30 s, ACK silences) while the beam is broken with no truck.
+Buzzer: chirp when a truck docks; beep (stops after `alarm_max_ms`, ACK silences) while the beam is broken with no truck.
 Turn off with `CHIRP_ON_TRUCK` / `ALARM_BEAM_NO_TRUCK` in `config.h`.
 
 ## Polling from the inventory app
@@ -67,11 +67,16 @@ Saved in the board's flash, so they survive power loss. Take effect immediately,
 | `truck_on_ms` | 2000 | 500-30000 | Truck seen this long → amber |
 | `truck_off_ms` | 3000 | 500-60000 | Truck gone this long → red |
 | `green_hold_ms` | 2000 | 0-10000 | Green (and reader) held after the beam clears |
+| `chirp_ms` | 200 | 50-2000 | Length of the truck-docked chirp |
+| `beep_ms` | 250 | 100-2000 | Alarm beep on time = off time (smaller = faster beeping) |
+| `alarm_max_ms` | 30000 | 1000-120000 | Alarm stops by itself after this (ACK stops it sooner) |
+| `blink_ms` | 500 | 200-2000 | Maint amber blink on time = off time |
 
 `GET /config`:
 ```json
 {"door":"door04","chirp_on_truck":true,"alarm_beam_no_truck":true,"truck_on_ms":2000,
- "truck_off_ms":3000,"green_hold_ms":2000,"rev":3,"writable":true}
+ "truck_off_ms":3000,"green_hold_ms":2000,"chirp_ms":200,"beep_ms":250,"alarm_max_ms":30000,
+ "blink_ms":500,"rev":3,"writable":true}
 ```
 
 `POST /config` - form-encoded, send only the fields you change. Every value is checked first; one bad value
@@ -104,6 +109,6 @@ Security
 - Only GielowONE's **server** calls `POST /config`. Its web page talks to the server, never to the box,
   so the key never reaches a browser. Log who changed what (the box only logs the IP on Serial).
 
-Suggested GielowONE screen: one row per door (from `/status`), an Edit button that opens the six settings
+Suggested GielowONE screen: one row per door (from `/status`), an Edit button that opens the ten settings
 (from `/config`), Save → server POSTs to that box → show the returned `rev`. A box that was replaced
 comes up on the `config.h` defaults (`rev` 0): the server can re-send its saved settings when it sees that.

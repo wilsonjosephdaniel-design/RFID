@@ -49,8 +49,8 @@ inventory app only reads a status page from each box (`docs/STATUS_API.md`).
 | MAINT key on (DI5) | amber blinking | off |
 
 Buzzer (CH4): one short chirp when a truck docks (red → yellow), and a beep while the forklift beam is
-broken at an empty door (red) - up to 30 s, ACK button (DI4) silences it. Turn either off in `config.h`
-(`CHIRP_ON_TRUCK`, `ALARM_BEAM_NO_TRUCK`).
+broken at an empty door (red) - stops after 30 s, ACK button (DI4) silences it sooner. Turn either off, or change chirp length,
+beep speed, alarm length and maint blink speed, in `config.h` or remotely (`docs/STATUS_API.md`).
 
 Truck must be gone 3 s before red. A cut truck-sensor wire reads "no truck" = red. Times and buzzer options
 are in `config.h`.
