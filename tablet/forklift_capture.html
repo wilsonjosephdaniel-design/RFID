@@ -177,7 +177,10 @@ async function poll() {
       if (failCount) log("Box answering again");
       failCount = 0;
     } catch (e) {
-      if (failCount++ === 0) log("Box not answering: " + e.message);
+      if (failCount++ === 0) {
+        log("Box not answering: " + e.message);
+        diagnose($("url").value);
+      }
     }
   }
   const nowGreen = force || state === "green";
@@ -187,6 +190,19 @@ async function poll() {
     if (green) { lastShot = 0; tick(); }
   }
   show(force ? "green" : state);
+}
+
+// Box reachable but unreadable = missing CORS header; unreachable = address/network.
+async function diagnose(url) {
+  try {
+    await fetch(url, { mode: "no-cors", cache: "no-store" });
+    log("CHECK: the box IS reachable, but it won't let this page read its reply. " +
+        "Its status page must send the header  Access-Control-Allow-Origin: *");
+    $("raw").textContent = "Box reachable, reply blocked - needs header Access-Control-Allow-Origin: *";
+  } catch (e) {
+    log("CHECK: can't reach that address at all. Check the IP and the /status part of the URL.");
+    $("raw").textContent = "Address not reachable from this tablet";
+  }
 }
 
 function tick() {
