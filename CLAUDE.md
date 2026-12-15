@@ -1,6 +1,7 @@
 # RFID Panel Box — Claude Code handoff
 
 You are picking up firmware work for Gielow Pickles' dock-door RFID panel boxes.
+Latest state (two-board bench, R700 trigger, what is flashed): `docs/HANDOFF.md`.
 Read `README.md` first, then `docs/STATUS_API.md`, then `firmware/rfid_panel_box/rfid_panel_box.ino`.
 
 ## What to do (in order)
